@@ -62,12 +62,12 @@ func ValidateProfile(p *v1.Instrumentation) error {
 
 	ownImage := spec.Java.Image != ""
 	for i, name := range spec.Propagators {
-		if !slices.Contains(knownPropagators, name) && !(ownImage && namePattern.MatchString(name)) {
+		if !slices.Contains(knownPropagators, name) && (!ownImage || !namePattern.MatchString(name)) {
 			bad(fmt.Sprintf("spec.propagators[%d]", i), "is not a propagator the agent knows")
 		}
 	}
 	if s := spec.Sampler; s != nil {
-		if !slices.Contains(knownSamplers, s.Type) && !(ownImage && namePattern.MatchString(s.Type)) {
+		if !slices.Contains(knownSamplers, s.Type) && (!ownImage || !namePattern.MatchString(s.Type)) {
 			bad("spec.sampler.type", "is not a sampler the agent knows")
 		}
 		if strings.HasSuffix(s.Type, "traceidratio") && s.Argument != "" {

@@ -85,7 +85,11 @@ func (r *InstrumentationReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	invalid := instrument.ValidateProfile(profile)
 	switch {
+	case invalid != nil:
+		// The webhook skips every pod that uses this profile (profile_invalid).
+		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, "InvalidProfile", invalid.Error()
 	case len(rejected) > 0:
 		ready.Status, ready.Reason = metav1.ConditionFalse, "PodsNotCreated"
 		ready.Message += "; " + firstOf(rejected)

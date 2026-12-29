@@ -5,6 +5,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - Unreleased
+
+Safety release for Java auto-instrumentation. Read "From 0.9.0" in `docs/installation.md` before upgrading.
+
+### Security
+- **The webhook no longer returns values it looked up.** In 0.9.0, anyone who could reach the webhook could read a
+  ConfigMap value in any namespace by name and key. The answer now contains references that the kubelet resolves, and
+  it does not confirm guesses. Literal values in a profile's `env` are not secret: use `valueFrom`.
+- **Exporter endpoints leave the cluster as scheme, host and port only.** Operators 0.7 to 0.9.0 sent the exporter URL
+  as written, including user info, path and query. If such a URL holds a password or token, rotate it.
+- Built with Go 1.26.12 and golang.org/x/net 0.65.0, which fix GO-2026-6859, GO-2026-7037, GO-2026-7039,
+  GO-2026-7049, GO-2026-7051 and GO-2026-7052. Base images updated.
+- `SECURITY.md` describes the permissions, changes and data of both modes.
+
 ### Changed
 - **Pods with several Java containers are instrumented without an annotation.** Every container recognised as Java
   gets the agent and reports as its own service (`<workload>-<container>`); before, such a pod was skipped as
@@ -13,6 +27,38 @@ All notable changes to this project are documented here. The format follows
 - **The readiness report is sent when it changes.** It is built at every observer tick (one minute by default) and
   sent when its content differs from the last one sent, and at least every `READINESS_INTERVAL` (5 minutes) as a
   heartbeat, on the existing cluster connection. Status changes reach CollectorCtrl within about a minute.
+- Default memory limit 1 GiB (was 256 MiB) and request 256 MiB (was 128 MiB); sizing table in `docs/installation.md`.
+- The chart refuses `instrumentation.enabled=true` with `rbac.clusterScoped=false`: that combination instrumented every
+  namespace except the operator's own, without canary limit or revert.
+- The chart and the `Instrumentation` CRD check instrumentation values. Endpoints must start with `http://` or
+  `https://`, also with protocol `grpc`; the Java agent does not start with `grpc://`.
+- Only the label values `true` and `canary` count.
+- A canary is judged by the containers that carry the agent and by the agent init container, and by restarts in its
+  first 30 minutes. Sidecar restarts and healthy long-running canaries no longer cause a revert.
+- A reverted canary is evicted instead of deleted, so a PodDisruptionBudget is respected; a pod that is not Ready is
+  deleted when its budget refuses. The operator needs `create` on `pods/eviction`.
+- Releases are published only after the tests for the tag passed and its signed image exists.
+
+### Fixed
+- Injection no longer makes the API server reject pods in namespaces with a LimitRange or quota, and no longer lowers a
+  Guaranteed pod to Burstable: the init container takes the application container's resources. It is never privileged
+  and runs as a non-root user where root is not allowed.
+- Name and mount path clashes, Windows pods and invalid profiles are skipped with a reason, and an invalid profile
+  shows `Ready=False`. One unreadable `Instrumentation` no longer stops the operator from starting.
+- A canary whose agent image cannot be pulled or started is reverted after 3 minutes. Every failing canary of a
+  revision is reverted, and a failed removal is tried again.
+- A profile is no longer `Ready=True` while its pods crash-loop, cannot start or cannot be created.
+- JVM flags from several `envFrom` ConfigMaps, with a prefix, or from optional ConfigMaps are kept exactly.
+- `OTEL_*` settings from `envFrom` ConfigMaps win over the profile, and `OTEL_RESOURCE_ATTRIBUTES` is merged.
+- A slow registry no longer costs the next pods their image's JVM flags. When injector webhooks cannot be listed, pods
+  that ask another injector are left alone.
+- One workload with unusual settings no longer makes the server reject the readiness report of the whole cluster; its
+  evidence is shortened and marked `evidence_truncated`.
+- The readiness report counts as sent only when it was handed over, and is sent again after every reconnect.
+- "Rolled out" is reported only when all running pods carry the agent. A running canary, an opt-out and a switch to
+  another vendor are described correctly, and the operator's own webhook is no longer a conflicting injector.
+- `instrumentation.defaultProfile.sampler.argument=0` was dropped, so all traces were sampled instead of none.
+- The documented upgrade and enable commands failed on installs from 0.8.
 
 ## [0.9.0] - 2026-11-03
 

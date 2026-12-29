@@ -500,3 +500,15 @@ func TestOTelEndpointsCarryNoCredentials(t *testing.T) {
 		t.Errorf("%+v", v)
 	}
 }
+
+func TestOnlyWebhookLabelValuesRequestInjection(t *testing.T) {
+	for value, want := range map[string]bool{"true": true, "canary": true, "all": false, "yes": false, "True": false, " true": false} {
+		got := false
+		for _, r := range detectRequests(&evidence{labels: map[string]string{LabelInstrumentJava: value}}, nil) {
+			got = got || r.Vendor == "collectorctrl"
+		}
+		if got != want {
+			t.Errorf("label %q: request = %v, want %v", value, got, want)
+		}
+	}
+}

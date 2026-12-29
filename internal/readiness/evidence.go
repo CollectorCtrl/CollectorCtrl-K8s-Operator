@@ -449,8 +449,9 @@ func detectRequests(e *evidence, nsAnnotations map[string]string) []Request {
 	if e.labels["admission.datadoghq.com/enabled"] == "true" {
 		out = append(out, Request{Vendor: "datadog", Via: "pod label admission.datadoghq.com/enabled"})
 	}
-	switch strings.ToLower(strings.TrimSpace(e.labels[LabelInstrumentJava])) {
-	case "true", "all", "yes", "canary":
+	// Exactly the values the webhook accepts (instrument.ModeOf).
+	switch e.labels[LabelInstrumentJava] {
+	case "true", "canary":
 		out = append(out, Request{Vendor: "collectorctrl", Language: LangJava, Via: "pod label " + LabelInstrumentJava})
 	}
 	return out

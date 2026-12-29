@@ -225,7 +225,7 @@ func (r *Reader) Config(ctx context.Context, image string, creds CredentialSourc
 			r.inflight = map[string]*fetchCall{}
 		}
 		r.inflight[key] = call
-		go r.run(key, ref, cred, call)
+		go r.run(key, ref, cred, call) //nolint:gosec // G118: the fetch is shared and outlives this caller; run sets its own deadline
 	}
 	r.mu.Unlock()
 	select {

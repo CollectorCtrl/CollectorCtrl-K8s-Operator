@@ -731,3 +731,13 @@ func TestJobPodFailedByAgentInitContainer(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidProfileIsNotReady(t *testing.T) {
+	profile := &v1.Instrumentation{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "collectorctrl-operator"},
+		Spec: v1.InstrumentationSpec{Exporter: v1.ExporterSpec{Endpoint: "grpc://gw:4317"}}}
+	r, c := profileFixture(t, profile)
+	got := reconcileProfile(t, r, c)
+	if len(got.Status.Conditions) != 1 || got.Status.Conditions[0].Status != metav1.ConditionFalse || got.Status.Conditions[0].Reason != "InvalidProfile" {
+		t.Fatalf("conditions = %+v, want Ready=False InvalidProfile", got.Status.Conditions)
+	}
+}

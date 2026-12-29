@@ -19,7 +19,7 @@ to new pods (nothing running is touched), and designed to fail towards "pod star
 
 ```bash
 helm upgrade --install collectorctrl-operator oci://ghcr.io/collectorctrl/charts/collectorctrl-operator \
-  --version 0.5.0 --namespace collectorctrl-operator --reset-then-reuse-values \
+  --version 0.5.1 --namespace collectorctrl-operator --reset-then-reuse-values \
   --set instrumentation.enabled=true \
   --set instrumentation.defaultProfile.create=true \
   --set instrumentation.defaultProfile.exporterEndpoint=http://otel-agent.observability:4318
@@ -262,7 +262,7 @@ that exists. Use the label when you want to be certain.
 
 ```bash
 helm upgrade collectorctrl-operator oci://ghcr.io/collectorctrl/charts/collectorctrl-operator \
-  --version 0.5.0 --namespace collectorctrl-operator --reset-then-reuse-values \
+  --version 0.5.1 --namespace collectorctrl-operator --reset-then-reuse-values \
   --set instrumentation.enabled=false
 
 # Pods that still carry the agent, and the workload each belongs to
