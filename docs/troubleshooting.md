@@ -23,6 +23,9 @@ kubectl -n collectorctrl-operator logs <pod> --previous
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `ImagePullBackOff` | The image tag does not exist yet (for example `0.8.0` before the release tag was pushed), or the registry needs credentials | Use `--set image.tag=main --set image.pullPolicy=Always` for testing, or mirror the image and set `imagePullSecrets` |
+| `OOMKilled` within seconds of the start, again and again | The cluster has more objects than the memory limit allows | Raise `resources.limits.memory` ([sizing](installation.md#sizing)); up to 0.9.0 the default was 256 MiB |
+| `helm upgrade` fails with `nil pointer evaluating interface {}.enabled` or `chart defaults for instrumentation are missing` | `--reuse-values` ignores the defaults of the newer chart | Use `--reset-then-reuse-values` or your values file ([upgrading](installation.md#upgrading)) |
+| `helm` fails with `values don't meet the specifications of the schema(s)` | A misspelled or invalid value under `instrumentation` | Fix the value named in the message |
 | `CreateContainerConfigError`: secret not found | The enrollment Secret is missing, or the key is not `enrollment-token` | Create it in the operator's namespace (see [installation.md](installation.md#install-with-helm)) |
 | Pod stays `Pending` | The credential PVC cannot be bound | Check `kubectl -n collectorctrl-operator get pvc`; set `credentialStorage.storageClassName` or `existingClaim` |
 | `invalid OpAMP TLS configuration` | The CA file is unreadable or not PEM | Check that the `opampCAConfigMap` key is `ca.crt` and holds PEM certificates |
@@ -108,7 +111,8 @@ Start with the pod: `kubectl get pod <name> -o jsonpath='{.metadata.annotations}
 | `skipped` with `container_ambiguous` or `not_java` | Several candidate containers, or no container looks like Java | Annotate `collectorctrl.io/instrument-container` and, if needed, `collectorctrl.io/language: java` on the pod template |
 | `skipped` with `reverted` | A canary pod of this revision crash-looped | Read `status.workloads[]` of the profile for the reason; fix and roll out a new revision |
 | Both canary pods got the agent | Two pods were admitted in the same instant and the pod cache lagged | Known limit; use `replicas: 1` for the canary step or accept two |
-| Pod stuck in `Init:ImagePullBackOff` | The agent image (`ghcr.io/open-telemetry/opentelemetry-operator/autoinstrumentation-java`) is not reachable | Mirror it and set `spec.java.image` on the profile |
+| Pod stuck in `Init:ImagePullBackOff` | The agent image (`ghcr.io/open-telemetry/opentelemetry-operator/autoinstrumentation-java`) is not reachable. A canary is reverted after a short wait; pods labelled `"true"` stay stuck | Mirror it and set `spec.java.image` on the profile, or set the label to `"false"` to get the application running ([Turn it off](auto-instrumentation.md#turn-it-off)) |
+| No new pods; the ReplicaSet shows `FailedCreate` naming `collectorctrl-java-agent` | An admission rule rejects the added init container | Allow it in the policy, or set the label to `"false"` ([what can still stop a pod](auto-instrumentation.md#what-can-still-stop-a-pod)) |
 | JVM flags from the Dockerfile disappeared | `env` shadows image `ENV`, and `registry.readImageConfig` is off (`image_env_not_checked` in the reason) | Set `readImageConfig: true` (and `credentialsSecret` for private images), or put the flags into the pod spec |
 | `webhook configuration not updated yet` repeats in the logs | The `MutatingWebhookConfiguration` does not exist or RBAC lacks `get`/`update` on it | Check `WEBHOOK_CONFIGURATION_NAME` matches the object; with raw manifests apply `deploy/webhook.yaml` |
 

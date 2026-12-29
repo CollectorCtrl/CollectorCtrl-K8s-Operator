@@ -58,3 +58,17 @@ Create the name of the service account to use
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+Refuse values that would render an unsafe or broken auto-instrumentation setup.
+Included first in webhook.yaml, the template Helm renders first, so the user
+sees these messages instead of a nil pointer error.
+*/}}
+{{- define "collectorctrl-operator.validateInstrumentation" -}}
+{{- if not (and .Values.instrumentation (kindIs "map" .Values.instrumentation.webhook)) }}
+{{- fail "chart defaults for instrumentation are missing: --reuse-values drops the defaults of a newer chart. Upgrade with --reset-then-reuse-values (Helm 3.14 or later) or with your full values file (-f)" }}
+{{- end }}
+{{- if and .Values.instrumentation.enabled (not .Values.rbac.clusterScoped) }}
+{{- fail "instrumentation.enabled=true needs rbac.clusterScoped=true: a namespace-scoped operator cannot limit canaries or revert failing pods in the namespaces its webhook would change" }}
+{{- end }}
+{{- end }}

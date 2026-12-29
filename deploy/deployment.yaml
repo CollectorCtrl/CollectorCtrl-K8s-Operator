@@ -85,6 +85,7 @@ spec:
             - name: INSTRUMENTATION
               # "true" serves the Java auto-instrumentation webhook; apply
               # deploy/webhook.yaml and deploy/crd-instrumentation.yaml too.
+              # Do not combine it with WATCH_NAMESPACE.
               value: "false"
             - name: WEBHOOK_SERVICE_NAME
               value: collectorctrl-operator-webhook
@@ -129,10 +130,10 @@ spec:
           resources:
             limits:
               cpu: 500m
-              memory: 256Mi
+              memory: 1Gi
             requests:
               cpu: 100m
-              memory: 128Mi
+              memory: 256Mi
       volumes:
         - name: credentials
           persistentVolumeClaim:

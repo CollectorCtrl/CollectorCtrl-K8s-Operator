@@ -57,12 +57,20 @@ make run
   parser with arbitrary input. They must never panic, and the readiness target asserts that a credential passed in
   `JAVA_TOOL_OPTIONS` or `NODE_OPTIONS` never reaches the report. Seed inputs run with every `go test`; add any
   crasher the fuzzer finds as a seed.
-- **End-to-end on kind** (`hack/e2e-kind.sh`, run by CI on two Kubernetes versions). It installs the chart with a
-  local image and auto-instrumentation enabled, adds an opted-in collector and sample applications, checks that
+- **Repository tests** (`hack/repo_test.go`) check what the Go code cannot: the chart refuses unsafe or misspelled
+  instrumentation values, the documented commands use `--reset-then-reuse-values`, and a release is published only
+  after CI. They need the `helm` binary.
+- **End-to-end on kind** (`hack/e2e-kind.sh`, run by CI on two Kubernetes versions). It installs the published 0.8.0
+  chart, upgrades it with the documented commands to the local image with auto-instrumentation enabled, adds an
+  opted-in collector and sample applications, checks that
   the service account has exactly the documented permissions (and no Secret access), that the operator reconciles
   without RBAC errors or restarts, that the webhook publishes its CA bundle, merges `JAVA_TOOL_OPTIONS`, limits a
   canary to one pod, leaves a pod with a foreign agent alone and rolls the count up into the profile's status, and
-  that uninstalling keeps the credential volume. No server is needed:
+  that uninstalling keeps the credential volume. A real Java application with the real agent image runs in a namespace
+  that enforces Pod Security `restricted`; the test passes only when its server span arrives at a collector with the
+  expected `service.name` and `k8s.*` attributes. Canaries with a broken and with an unpullable agent image must be
+  reverted, and a namespace with a `LimitRange` must still get its pods. The cluster needs access to Docker Hub and
+  `ghcr.io`; no CollectorCtrl server is needed:
 
   ```bash
   kind create cluster --name e2e
@@ -96,12 +104,12 @@ Releases are cut from `main` by pushing a tag; GitHub Actions does the rest.
    git push origin vX.Y.Z
    ```
 
-3. Two workflows run on the tag:
-   - **CI** (`build-operator.yml`) verifies, runs the kind end-to-end tests, then builds
+3. **CI** (`build-operator.yml`) runs on the tag, one step after the other. If a step fails, the later ones do not run:
+   - **Verify, test, image:** it verifies, runs the kind end-to-end tests, then builds
      `ghcr.io/collectorctrl/collectorctrl-k8s-operator/operator:X.Y.Z` and `:X.Y` for linux/amd64 and linux/arm64
      with SBOM and provenance, and signs it with cosign.
-   - **Release** (`release.yml`) checks that the tag, chart `appVersion`, changelog section and raw-manifest image
-     tag agree, pushes the signed chart to `oci://ghcr.io/collectorctrl/charts`, and creates the GitHub Release
+   - **Release:** it then calls `release.yml`, which checks that the tag, chart `appVersion`, changelog section and raw-manifest image
+     tag agree and that the signed image for the tag exists, pushes the signed chart to `oci://ghcr.io/collectorctrl/charts`, and creates the GitHub Release
      with notes from the changelog, the chart package, the raw manifests and `SHA256SUMS`. Versions with a
      hyphen (`0.9.0-rc.1`) become pre-releases.
 
@@ -111,10 +119,11 @@ Tags are never moved or reused. Each push to `main` also publishes `:main` and `
 
 | Workflow | Runs on | Checks |
 | --- | --- | --- |
-| CI | push, pull request, tags | `make verify`, golangci-lint, govulncheck, fuzzing, kind end-to-end tests (two Kubernetes versions), image build; push and sign outside PRs |
+| CI | push, pull request, tags | `make verify`, golangci-lint, govulncheck, fuzzing, kind end-to-end tests (two Kubernetes versions), image build; push and sign outside PRs; release on tags |
 | CodeQL | push, pull request, weekly | Go security analysis (`security-extended`) |
 | Dependency review | pull request | New dependencies with known vulnerabilities (high and above) or incompatible licences |
 | OpenSSF Scorecard | push to `main`, weekly | Repository security practices; results in code scanning and on the badge |
-| Release | tags | Chart, raw manifests and GitHub Release |
+| Known vulnerabilities | daily | govulncheck on `main` and on the last release tag |
+| Release | called by CI on tags, after the image | Chart, raw manifests and GitHub Release |
 
 All actions are pinned to commit SHAs; Dependabot proposes grouped updates every Monday.

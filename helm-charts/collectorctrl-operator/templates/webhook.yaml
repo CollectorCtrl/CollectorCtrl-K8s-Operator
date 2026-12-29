@@ -1,3 +1,4 @@
+{{- include "collectorctrl-operator.validateInstrumentation" . }}
 {{- if .Values.instrumentation.enabled }}
 # Java auto-instrumentation: the API server calls the operator for every new
 # pod that carries collectorctrl.io/instrument-java. The operator generates its

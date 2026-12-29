@@ -1,12 +1,14 @@
 name: Release
 
-# Pushing a tag vX.Y.Z publishes the release. The CI workflow builds, signs and
-# pushes the image for the same tag; this workflow publishes the Helm chart
-# (OCI, signed), the raw manifests and the GitHub Release with notes taken from
-# CHANGELOG.md. It refuses to run if the tag, chart and changelog disagree.
+# Publishes the Helm chart (OCI, signed), the raw manifests and the GitHub
+# Release with notes taken from CHANGELOG.md. It has no trigger of its own: the
+# CI workflow calls it for a pushed tag vX.Y.Z, after the tests passed and the
+# image for that tag was pushed and signed. It refuses to run if the tag, chart
+# and changelog disagree or if the image is missing.
+# Calling it, instead of merging it into CI, keeps the chart's signing identity
+# (.../release.yml@refs/tags/vX.Y.Z) that docs/verifying.md tells users to check.
 on:
-  push:
-    tags: ['v*']
+  workflow_call:
 
 permissions:
   contents: read
@@ -64,6 +66,15 @@ jobs:
           ls -l dist
 
       - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Check the signed image for this tag exists
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cosign verify "$IMAGE:$VERSION" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/build-operator.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null \
+            || { echo "::error::$IMAGE:$VERSION is missing or not signed by CI for this tag"; exit 1; }
 
       - name: Push and sign the chart (OCI)
         id: chart

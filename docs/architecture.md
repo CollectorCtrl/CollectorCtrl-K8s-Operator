@@ -9,7 +9,8 @@ inferred. For installation and settings see [installation.md](installation.md) a
 1. **Observe, never control collectors.** The operator writes nothing to collector workloads or ConfigMaps;
    deployment stays with the customer's Helm charts, vendor operators and CI/CD. The one thing it changes, when
    enabled and asked per workload, is new application pods: it adds the OpenTelemetry Java agent through an
-   admission webhook that fails open ([auto-instrumentation.md](auto-instrumentation.md)).
+   admission webhook that fails open, and deletes a canary pod that fails with it
+   ([auto-instrumentation.md](auto-instrumentation.md)).
 2. **Opt in.** Configuration is read only from collectors that opt in (label or `CollectorMonitor`). Everything else
    contributes metadata and image names only.
 3. **Infer from evidence.** Role, stack and topology come from configuration and Kubernetes metadata, never from

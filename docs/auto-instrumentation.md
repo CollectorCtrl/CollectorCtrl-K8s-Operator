@@ -2,8 +2,8 @@
 
 From 0.9 the operator can add the **OpenTelemetry Java agent** to application pods you opt in. It is the first
 feature where the operator changes anything in your cluster, so it is off by default, opt-in per workload, limited
-to new pods (nothing running is touched), and designed to fail towards "pod starts without the agent", never
-"pod does not start".
+to new pods (nothing running is touched), and designed to fail towards "pod starts without the agent" rather than
+"pod does not start". [What can still stop a pod](#what-can-still-stop-a-pod) lists the cases that remain.
 
 - **OpenTelemetry only.** The agent image must carry an OpenTelemetry Java agent (upstream or an OTel-based
   distribution). Other vendors' agents are never injected.
@@ -11,18 +11,22 @@ to new pods (nothing running is touched), and designed to fail towards "pod star
   webhook would act on, is left alone and says why.
 - **JVM flags are preserved.** `JAVA_TOOL_OPTIONS` from the pod spec or a ConfigMap is extended, not replaced. With
   `registry.readImageConfig: true` the operator also reads flags baked into the image.
-- **Canary and revert.** Start with one pod per workload revision. If it crash-loops, the revision is reverted and
-  the pod replaced by one without the agent.
+- **Canary and revert.** Start with one pod per workload revision. If it crash-loops or its agent image cannot be
+  pulled, the revision is reverted and the pod replaced by one without the agent.
 
 ## Enable it
 
 ```bash
 helm upgrade --install collectorctrl-operator oci://ghcr.io/collectorctrl/charts/collectorctrl-operator \
-  --version 0.5.0 --namespace collectorctrl-operator --reuse-values \
+  --version 0.5.0 --namespace collectorctrl-operator --reset-then-reuse-values \
   --set instrumentation.enabled=true \
   --set instrumentation.defaultProfile.create=true \
   --set instrumentation.defaultProfile.exporterEndpoint=http://otel-agent.observability:4318
 ```
+
+`--reset-then-reuse-values` needs Helm 3.14 or later; `--reuse-values` fails on an install that came from 0.8. When you
+upgrade from 0.8, apply the CRDs first ([upgrading](installation.md#upgrading)). The operator must be installed
+cluster-wide: the chart refuses this with `rbac.clusterScoped=false`.
 
 This installs the `Instrumentation` CRD (with the chart's other CRD), a `MutatingWebhookConfiguration` with
 `failurePolicy: Ignore`, a Service for the webhook, and a `default` profile in the release namespace. The operator
@@ -115,8 +119,9 @@ For a new pod with the label, in this order:
    else the single application container (noted as `language_assumed`). Several containers of unknown language:
    skip (`container_ambiguous`). A Node.js, Python, .NET or Go container only: skip (`not_java`). When several
    containers of a pod are instrumented, each reports as its own service, `<workload>-<container>`.
-7. **Launcher.** The `JAVA_TOOL_OPTIONS` the process would have had is found: a literal value, a ConfigMap key (read
-   and inlined), an `envFrom` ConfigMap, else the image configuration when the registry read is allowed. A value
+7. **Launcher.** The `JAVA_TOOL_OPTIONS` the process would have had is found: a literal value, a ConfigMap key
+   or an `envFrom` ConfigMap, else the image configuration when the registry read is allowed. A value from a
+   ConfigMap is not copied into the pod: the pod gets a reference to it that the kubelet resolves. A value
    from a Secret, a field or resource reference, or an `envFrom` Secret without `instrument-force`: skip
    (`launcher_unreadable`). The operator never reads Secrets.
 8. **Mutation.** An `emptyDir` volume, an init container that copies `/javaagent.jar` from the agent image into
@@ -144,6 +149,22 @@ kubectl -n shop get pods -L collectorctrl.io/instrumented \
 
 The webhook always answers *allowed*. If the operator is down or slow (5 s timeout), the API server skips it
 (`failurePolicy: Ignore`) and the pod starts without the agent.
+
+## What can still stop a pod
+
+`failurePolicy: Ignore` covers a webhook that does not answer. Once the agent has been added, the pod has one more
+init container, and these cases remain:
+
+| Case | What happens | What to do |
+| --- | --- | --- |
+| **The agent image cannot be pulled** (registry blocked or rate-limited, wrong name, missing pull secret) | The pod waits in `Init:ImagePullBackOff` and the application does not start. A `canary` is reverted and replaced after a short wait. With `"true"` every new pod of the workload is affected, also after a node drain or scale-up | Mirror the image and set `spec.java.image`. Run a canary on the same node pools before `"true"`. A canary proves the pull on its own node only |
+| **An admission rule rejects the changed pod** (a policy on allowed registries or init containers, for example) | The API server refuses the pod. The controller of the workload shows `FailedCreate` events, and there is no pod to revert, not even for a canary | Allow the agent image and the `collectorctrl-java-agent` init container in the policy, or remove the label |
+| **The application fails with the agent** (too little memory, an incompatible library) | The container restarts. A `canary` is reverted; with `"true"` it keeps restarting | Leave room for the agent in the memory limit; start with a canary |
+
+A rolling update keeps the old pods while new ones do not become ready, so a failed rollout normally does not take the
+application down. A `Recreate` strategy, a node drain or a single replica does not have that protection.
+
+To get an affected workload running again, set the label to `"false"`; see [Turn it off](#turn-it-off).
 
 ## Image ENV
 
@@ -177,6 +198,50 @@ rollout to take the agent out again. Pods already carrying the agent are never m
 kubectl -n collectorctrl-operator get instrumentation default -o yaml   # status.workloads[], podsInstrumented
 ```
 
+## Turn it off
+
+The agent is added when a pod is created, so it is also removed only when a pod is replaced. Turning the feature off
+never touches running pods: they keep the agent, and keep sending telemetry, until they restart.
+
+**One workload.** Set the label to `"false"` (or remove it) in the pod template, in your Helm values or Git source.
+Changing the template starts a normal rollout, and the new pods have no agent:
+
+```bash
+kubectl -n shop patch deployment orders --type merge \
+  -p '{"spec":{"template":{"metadata":{"labels":{"collectorctrl.io/instrument-java":"false"}}}}}'
+```
+
+**One profile.** Delete the `Instrumentation`, then restart the workloads that used it. A workload without a profile is
+skipped (`no_profile`), but one whose namespace profile is gone falls back to `default` in the operator namespace if
+that exists. Use the label when you want to be certain.
+
+**The whole cluster.** Disable the feature, then restart what still carries the agent:
+
+```bash
+helm upgrade collectorctrl-operator oci://ghcr.io/collectorctrl/charts/collectorctrl-operator \
+  --version 0.5.0 --namespace collectorctrl-operator --reset-then-reuse-values \
+  --set instrumentation.enabled=false
+
+# Pods that still carry the agent, and the workload each belongs to
+kubectl get pods -A -l collectorctrl.io/instrumented=java \
+  -o custom-columns='NAMESPACE:.metadata.namespace,POD:.metadata.name,OWNER:.metadata.ownerReferences[0].name'
+kubectl -n shop rollout restart deployment/orders
+```
+
+Helm removes the webhook, its RBAC and the default profile it created, including the record of reverted revisions in
+the profile's status. Profiles you created yourself stay. From this moment new pods start without the agent, and
+failing canaries are no longer reverted, so restart the remaining pods soon.
+
+**In an emergency**, stop injection at once without Helm. The operator cannot recreate the object; the next
+`helm upgrade` with the feature enabled does:
+
+```bash
+kubectl delete mutatingwebhookconfiguration collectorctrl-operator-java
+```
+
+The opt-in labels stay on your workloads. If you enable the feature again, their next new pods get the agent again.
+To remove the operator altogether, continue with [Uninstall](installation.md#uninstall).
+
 ## Permissions
 
 With `instrumentation.enabled=true` the ClusterRole gains: `get`/`list`/`watch` on `instrumentations`,
@@ -193,5 +258,7 @@ workloads, ConfigMaps or other Secrets. The kind end-to-end test checks exactly 
 - The webhook decides from the pod and its namespace, plus the `collectorctrl.io/language` annotation of the owning
   Deployment, StatefulSet or DaemonSet. Other workload-level annotations
   must be on the pod template to be seen by the webhook.
-- Namespace-scoped installs (`rbac.clusterScoped=false`) instrument pods in the release namespace only, because the
-  operator only sees that namespace; the webhook configuration is still cluster-scoped.
+- Not available in namespace-scoped installs. The chart refuses `rbac.clusterScoped=false` with
+  `instrumentation.enabled=true`, because the webhook is cluster-wide while such an operator sees one namespace: it
+  could neither limit canaries nor revert failing pods elsewhere. With raw manifests, do not combine
+  `deploy/webhook.yaml` with `WATCH_NAMESPACE`.

@@ -22,13 +22,13 @@ There are three ways to configure the operator:
 | `readiness.enabled` | `true` | Instrumentation readiness report on the cluster connection (needs `clusterObserver.enabled`). Adds `list` on namespaces and mutatingwebhookconfigurations to the ClusterRole |
 | `readiness.interval` | `5m` | How often the report is sent (1 min to 1 h) |
 | `readiness.excludeNamespaces` | `kube-system`, `kube-public`, `kube-node-lease` | Namespaces never scanned. The operator's own namespace is always skipped |
-| `instrumentation.enabled` | `false` | Java auto-instrumentation: pod webhook (`failurePolicy: Ignore`), `Instrumentation` controller and extra RBAC ([auto-instrumentation.md](auto-instrumentation.md#permissions)) |
+| `instrumentation.enabled` | `false` | Java auto-instrumentation: pod webhook (`failurePolicy: Ignore`), `Instrumentation` controller and extra RBAC ([auto-instrumentation.md](auto-instrumentation.md#permissions)). Needs `rbac.clusterScoped=true` |
 | `instrumentation.defaultProfile.create` | `false` | Create the `default` `Instrumentation` in the release namespace |
 | `instrumentation.defaultProfile.exporterEndpoint` | `""` | OTLP endpoint for the default profile. Required when it is created |
 | `instrumentation.defaultProfile.exporterProtocol`, `propagators`, `sampler`, `resourceAttributes`, `javaImage`, `readImageConfig`, `registryCredentialsSecret`, `canary` | see `values.yaml` | The default profile's spec, field for field |
 | `instrumentation.registryCredentialSecrets` | `[]` | `dockerconfigjson` Secret names profiles may use; the operator gets `get` on exactly these |
 | `instrumentation.excludeNamespaces` | `kube-system`, `kube-public`, `kube-node-lease` | Namespaces the webhook never sees (the release namespace is always excluded) |
-| `instrumentation.webhook.timeoutSeconds` | `5` | API server timeout for the webhook call |
+| `instrumentation.webhook.timeoutSeconds` | `5` | API server timeout for the webhook call (1 to 30) |
 | `rbac.clusterScoped` | `true` | `true` watches all namespaces; `false` watches only the release namespace |
 | `rbac.authSecretNames` | `[]` | Secret names the operator may `get`, for monitors that use `auth.secretRef`. Empty grants no Secret access |
 | `credentialStorage.existingClaim` | `""` | Reuse an existing PVC for credentials |
@@ -40,12 +40,16 @@ There are three ways to configure the operator:
 | `imagePullSecrets` | `[]` | Pull secrets for a private mirror |
 | `replicaCount` | `1` | Must stay 1 (single credential writer) |
 | `leaderElection.enabled` | `false` | Leave disabled; only adds a Lease and its RBAC |
-| `resources` | 100m / 128Mi requests, 500m / 256Mi limits | Container resources |
+| `resources` | 100m / 256Mi requests, 500m / 1Gi limits | Container resources. Memory follows the number of pods, ReplicaSets and ConfigMaps in the cluster ([sizing](installation.md#sizing)) |
 | `serviceMonitor.enabled` | `false` | Create a Prometheus Operator ServiceMonitor for `:8080/metrics` |
 | `serviceMonitor.interval`, `scrapeTimeout`, `labels` | `30s`, `10s`, `{}` | ServiceMonitor settings |
 | `podSecurityContext`, `securityContext` | non-root 65532, RuntimeDefault seccomp, no capabilities, read-only root | Hardened by default; see `values-openshift.yaml` for OpenShift |
 | `nodeSelector`, `tolerations`, `affinity` | empty | Scheduling |
 | `serviceAccount.create`, `name`, `annotations` | `true`, generated, `{}` | Service account |
+
+The chart checks the `instrumentation` section against `values.schema.json`: an unknown key (including a misspelled
+`instrumentation`), a wrong type or an endpoint without `http://`, `https://` or `grpc://` stops the install with a
+message. Other values are not checked this way.
 
 ## Environment variables
 
@@ -69,7 +73,7 @@ The chart sets these values. You only need them when you run the binary yourself
 | `WEBHOOK_SERVICE_NAME` | Service the API server calls (default `collectorctrl-operator-webhook`); the serving certificate is issued for it |
 | `WEBHOOK_CONFIGURATION_NAME` | The operator's `MutatingWebhookConfiguration` (default `collectorctrl-operator-java`), which receives the CA bundle |
 | `WEBHOOK_CERT_DIR` | Where the generated certificate is written (default `/tmp/k8s-webhook-server/serving-certs`) |
-| `WATCH_NAMESPACE` | Restrict watches to one namespace |
+| `WATCH_NAMESPACE` | Restrict watches to one namespace. Not supported together with `INSTRUMENTATION=true` |
 | `POD_NAMESPACE` | The operator's own namespace (set from the downward API) |
 
 Flags: `--metrics-bind-address` (default `:8080`), `--health-probe-bind-address` (default `:8081`, which serves

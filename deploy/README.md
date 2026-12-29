@@ -14,7 +14,7 @@ What gets installed in the `collectorctrl-operator` namespace:
 | `credentials-pvc.yaml` | Retained 128Mi claim for per-workload credentials |
 | `deployment.yaml` | One observer replica, `Recreate` strategy, enrollment auth. `INSTRUMENTATION` is `"false"` |
 | `crd-instrumentation.yaml` | The `Instrumentation` CRD (same as the chart's `crds/instrumentation.yaml`) |
-| `webhook.yaml` | Optional: Service, `MutatingWebhookConfiguration` and extra RBAC for Java auto-instrumentation. Apply it and set `INSTRUMENTATION=true` (`INSTRUMENTATION=true ./deploy/deploy.sh`) |
+| `webhook.yaml` | Optional: Service, `MutatingWebhookConfiguration` and extra RBAC for Java auto-instrumentation. Apply it and set `INSTRUMENTATION=true` (`INSTRUMENTATION=true ./deploy/deploy.sh`). Not together with `WATCH_NAMESPACE` |
 | `example-instrumentation.yaml` | A `default` auto-instrumentation profile to edit and apply |
 
 Image: `ghcr.io/collectorctrl/collectorctrl-k8s-operator/operator:0.9.0` (set in `deployment.yaml`).
@@ -59,6 +59,22 @@ kubectl apply -f deploy/deployment.yaml
 
 For a private CA, create `kubectl create configmap collectorctrl-opamp-ca -n collectorctrl-operator --from-file=ca.crt=./ca.pem`
 and uncomment the `OPAMP_CA_FILE` lines in `deployment.yaml`.
+
+The memory limit in `deployment.yaml` (1 GiB) fits about 5,000 pods in the cluster; see
+[sizing](../docs/installation.md#sizing).
+
+## Turn Java auto-instrumentation off, uninstall
+
+```bash
+kubectl delete -f deploy/webhook.yaml
+kubectl -n collectorctrl-operator set env deployment/collectorctrl-operator INSTRUMENTATION=false
+kubectl get pods -A -l collectorctrl.io/instrumented=java   # keep the agent until you restart them
+```
+
+Restart those workloads before you remove the operator
+([details](../docs/auto-instrumentation.md#turn-it-off)). To uninstall, delete `deployment.yaml` and `rbac.yaml`;
+`credentials-pvc.yaml` holds the credentials, and deleting the two CRDs deletes every `CollectorMonitor` and
+`Instrumentation`.
 
 ## Observe a collector
 
