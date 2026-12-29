@@ -34,8 +34,11 @@ type Injector struct {
 
 type hookSelector struct{ namespace, object labels.Selector }
 
+// vendorCollectorCtrl is this operator's own webhook, whatever the release is
+// called. It adds the OpenTelemetry agent.
+const vendorCollectorCtrl = "collectorctrl"
+
 var injectorVendors = []vendorPattern{
-	{"collectorctrl", "collectorctrl"}, // this operator's own Java agent webhook (OpenTelemetry agent)
 	{"opentelemetry", "opentelemetry"},
 	{"datadog", "datadog"},
 	{"dynatrace", "dynatrace"},
@@ -65,6 +68,11 @@ func ClassifyWebhooks(configs []admissionv1.MutatingWebhookConfiguration) []Inje
 				text += " " + strings.ToLower(svc.Namespace+"/"+svc.Name)
 			}
 			vendor := vendorOf(text, injectorVendors)
+			// Only the hook's own name counts: another vendor's webhook can run
+			// in a namespace or release named after CollectorCtrl.
+			if strings.Contains(strings.ToLower(hook.Name), "collectorctrl") {
+				vendor = vendorCollectorCtrl
+			}
 			if vendor == "" || !injectsAgent(vendor, hook.Name) {
 				continue
 			}

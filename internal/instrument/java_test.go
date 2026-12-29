@@ -139,12 +139,17 @@ func TestImageEnvIsMergedWhenAllowed(t *testing.T) {
 	}
 	in = input(javaPod())
 	in.ImageEnv = func(string, string) (string, bool, error) { return "", false, errors.New("registry down") }
-	if res = Decide(in); !res.Injected || !contains(res.Notes, NoteImageEnvUnreadable) {
+	// RELI-8: flags of an image that cannot be read are not dropped silently.
+	if res = Decide(in); res.Injected || res.Code != CodeImageEnvUnreadable {
 		t.Fatalf("registry error: %+v", res)
+	}
+	in.Pod.Annotations = map[string]string{AnnotationForce: "true"}
+	if res = Decide(in); !res.Injected || !contains(res.Notes, NoteImageEnvUnreadable) {
+		t.Fatalf("registry error, forced: %+v", res)
 	}
 }
 
-func TestConfigMapLauncherIsInlinedAndSecretRefused(t *testing.T) {
+func TestConfigMapLauncherIsReferencedAndSecretRefused(t *testing.T) {
 	pod := javaPod(corev1.EnvVar{Name: "JAVA_TOOL_OPTIONS", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
 		LocalObjectReference: corev1.LocalObjectReference{Name: "jvm"}, Key: "opts"}}})
 	in := input(pod)
@@ -153,13 +158,14 @@ func TestConfigMapLauncherIsInlinedAndSecretRefused(t *testing.T) {
 	}
 	in.Lookup = func(cm, key string) (string, bool) { return "-Xmx2g", cm == "jvm" && key == "opts" }
 	res := Decide(in)
-	if !res.Injected || !contains(res.Notes, NoteConfigMapInlined) {
+	if !res.Injected || !contains(res.Notes, NoteConfigMapMerged) {
 		t.Fatalf("%+v", res)
 	}
 	Apply(pod, in, res)
-	e := pod.Spec.Containers[0].Env[0]
-	if e.ValueFrom != nil || e.Value != "-Xmx2g -javaagent:"+AgentJar {
-		t.Errorf("env = %+v", e)
+	env := pod.Spec.Containers[0].Env
+	if env[0].Name != launcherHelper || env[0].ValueFrom.ConfigMapKeyRef.Name != "jvm" || env[0].ValueFrom.ConfigMapKeyRef.Key != "opts" ||
+		env[1].Value != "$("+launcherHelper+") -javaagent:"+AgentJar {
+		t.Errorf("env = %+v", env)
 	}
 
 	secret := javaPod(corev1.EnvVar{Name: "JAVA_TOOL_OPTIONS", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "x"}}})
@@ -187,7 +193,7 @@ func TestEnvFromSecretNeedsForce(t *testing.T) {
 	}
 	res := Decide(in)
 	Apply(pod, in, res)
-	if got := envValue(pod.Spec.Containers[0], "JAVA_TOOL_OPTIONS"); got != "-Xms256m -javaagent:"+AgentJar {
+	if got := kubeletEnv(t, pod.Spec.Containers[0], configMaps{"jvm": {"JAVA_TOOL_OPTIONS": "-Xms256m"}})["JAVA_TOOL_OPTIONS"]; got != "-Xms256m -javaagent:"+AgentJar {
 		t.Errorf("JAVA_TOOL_OPTIONS = %q", got)
 	}
 }
@@ -337,8 +343,11 @@ func TestProfileRefAndMode(t *testing.T) {
 	if ns, n := ProfileRef(map[string]string{v1.AnnotationInstrumentation: "prod"}); ns != "" || n != "prod" {
 		t.Error(ns, n)
 	}
-	if ModeOf(map[string]string{v1.LabelInstrumentJava: "True"}) != v1.InstrumentModeAll || ModeOf(map[string]string{v1.LabelInstrumentJava: "Canary"}) != v1.InstrumentModeCanary || ModeOf(nil) != "" {
-		t.Error("mode")
+	for value, want := range map[string]string{"true": v1.InstrumentModeAll, "canary": v1.InstrumentModeCanary,
+		"": "", "false": "", "all": "", "yes": "", "True": "", " true": "", "Canary": ""} { // LIVE-14: what the webhook configuration selects
+		if got := ModeOf(map[string]string{v1.LabelInstrumentJava: value}); got != want {
+			t.Errorf("ModeOf(%q) = %q, want %q", value, got, want)
+		}
 	}
 }
 

@@ -13,10 +13,21 @@
 // something the operator can read and extend. Existing JVM flags are kept:
 // from the pod spec, from a ConfigMap, or from the image configuration when
 // the profile allows the registry read.
+//
+// Whoever can reach the webhook can send it a made-up admission request and
+// read the answer. The mutation therefore never contains a value the operator
+// looked up in a ConfigMap or with registry credentials, and reasons never
+// quote or characterise one. What a decision still tells: whether a ConfigMap
+// or key that a pod must have exists, whether such a value loads an APM agent,
+// which OTEL_* names it sets, and whether its resource attributes name the
+// service. Values are only searched for these fixed texts, never for text of
+// the request, which would confirm guesses.
 package instrument
 
 import (
+	"errors"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 
@@ -38,9 +49,25 @@ const (
 	InitContainerName = "collectorctrl-java-agent"
 	MountPath         = "/collectorctrl/java"
 	AgentJar          = MountPath + "/opentelemetry-javaagent.jar"
-	podNameEnv        = "COLLECTORCTRL_POD_NAME"
+	// Helper variables; see carry.
+	helperPrefix     = "COLLECTORCTRL_"
+	podNameEnv       = helperPrefix + "POD_NAME"
+	launcherHelper   = helperPrefix + "JAVA_TOOL_OPTIONS"
+	attributesHelper = helperPrefix + "OTEL_RESOURCE_ATTRIBUTES"
+
+	launcherEnv   = "JAVA_TOOL_OPTIONS"
+	attributesEnv = "OTEL_RESOURCE_ATTRIBUTES"
+	endpointEnv   = "OTEL_EXPORTER_OTLP_ENDPOINT"
+	samplerEnv    = "OTEL_TRACES_SAMPLER"
+
+	// agentUser runs the init container when the pod must not run as root but
+	// names no user: the agent image's own default user is root.
+	agentUser = int64(65532)
+
 	// AnnotationForce lets a pod be instrumented although JAVA_TOOL_OPTIONS
-	// could come from a Secret through envFrom (the explicit value then wins).
+	// could be set where the operator cannot read it: by a Secret through
+	// envFrom (the explicit value then wins), a ConfigMap that is not readable,
+	// or an image that could not be read (its flags are then lost).
 	AnnotationForce = "collectorctrl.io/instrument-force"
 )
 
@@ -60,17 +87,44 @@ const (
 	// CodeAlreadyInjected: the pod already carries this operator's agent (the
 	// API server re-invoked the webhook after another mutation). Nothing changes.
 	CodeAlreadyInjected = "already_injected"
+	// CodeProfileInvalid: the profile has a value that would break the pod or
+	// the agent (see ValidateProfile).
+	CodeProfileInvalid = "profile_invalid"
+	// CodeNameCollision: the pod already uses a volume, mount path, container
+	// or variable name the injection needs.
+	CodeNameCollision = "name_collision"
+	// CodeInjectorsUnknown: the pod asks another injector for an agent and the
+	// webhook configurations could not be read to see whether it would act.
+	CodeInjectorsUnknown = "injectors_unknown"
+	// CodeImageEnvUnreadable: the profile wants JVM flags of the image kept,
+	// but the image configuration could not be read (in time).
+	CodeImageEnvUnreadable = "image_env_unreadable"
+	// CodeUnsupportedOS: the agent image is a Linux image.
+	CodeUnsupportedOS = "unsupported_os"
 )
 
 // Notes on injected pods.
 const (
 	NoteImageEnvMerged     = "image_env_merged"
 	NoteImageEnvNotChecked = "image_env_not_checked"
-	NoteImageEnvUnreadable = "image_env_unreadable"
-	NoteConfigMapInlined   = "launcher_configmap_inlined"
+	NoteImageEnvUnreadable = "image_env_unreadable" // forced
+	NoteConfigMapMerged    = "launcher_configmap_merged"
+	NoteConfigMapForced    = "configmap_unread_forced"
 	NoteLanguageAssumed    = "language_assumed"
 	NoteEnvFromSecretForce = "envfrom_secret_forced"
+	// NoteEnvFromSecretOTel: OTEL_* variables from an envFrom Secret, if any,
+	// are overridden by the profile's.
+	NoteEnvFromSecretOTel = "envfrom_secret_otel_unchecked"
+	// NoteServiceNameUnread: OTEL_RESOURCE_ATTRIBUTES has parts the operator
+	// cannot read, so OTEL_SERVICE_NAME is left to the application.
+	NoteServiceNameUnread   = "service_name_unread"
+	NoteInjectorsNotChecked = "injectors_not_checked"
 )
+
+// ErrImageEnvPrivate is returned by an ImageEnvLookup when the image sets the
+// variable but could only be read with registry credentials. The value must
+// not appear in the admission response.
+var ErrImageEnvPrivate = errors.New("the image is private")
 
 // Workload is the pod's controller, as far as owner references tell.
 type Workload struct {
@@ -105,10 +159,11 @@ func OwnerOf(pod *corev1.Pod) Workload {
 	return w
 }
 
-// ModeOf maps the opt-in label to a mode; "" means not requested.
+// ModeOf maps the opt-in label to a mode; "" means not requested. Only the
+// exact values count: the API server calls the webhook for no others.
 func ModeOf(labels map[string]string) string {
-	switch strings.ToLower(strings.TrimSpace(labels[v1.LabelInstrumentJava])) {
-	case "true", "all", "yes":
+	switch labels[v1.LabelInstrumentJava] {
+	case "true":
 		return v1.InstrumentModeAll
 	case "canary":
 		return v1.InstrumentModeCanary
@@ -147,8 +202,11 @@ type Input struct {
 	// revision already exists.
 	CanaryTaken bool
 
-	NamespaceLabels  map[string]string
-	Injectors        []readiness.Injector // other injectors; the operator's own webhook removed
+	NamespaceLabels      map[string]string
+	NamespaceAnnotations map[string]string
+	Injectors            []readiness.Injector // other injectors; the operator's own webhook removed
+	// InjectorsChecked is false when the injectors, or the namespace their
+	// selectors match on, could not be read.
 	InjectorsChecked bool
 	Lookup           readiness.Lookup
 	LookupAll        readiness.LookupAll
@@ -166,11 +224,8 @@ type Result struct {
 	// are several.
 	Container string
 	Notes     []string
-	// javaToolOptions is the merged value to set, per instrumented container.
-	javaToolOptions map[string]string
-	// replaceConfigMapEnv is true when JAVA_TOOL_OPTIONS came from a ConfigMap
-	// key and is inlined as a literal.
-	replaceConfigMapEnv bool
+	// containers are the instrumented containers as they will be, by name.
+	containers map[string]corev1.Container
 }
 
 func skip(code, reason string) Result { return Result{Code: code, Reason: reason} }
@@ -204,6 +259,9 @@ func Decide(in Input) Result {
 	if in.Profile == nil {
 		return skip(CodeNoProfile, "no Instrumentation profile applies: create one in the namespace, name it with "+v1.AnnotationInstrumentation+", or create a default profile in the operator namespace")
 	}
+	if err := ValidateProfile(in.Profile); err != nil {
+		return skip(CodeProfileInvalid, fmt.Sprintf("Instrumentation %s/%s: %s", in.Profile.Namespace, in.Profile.Name, err))
+	}
 	if w, ok := in.Profile.Reverted(in.Namespace, in.Workload.Kind, in.Workload.Name, in.Workload.Revision); ok {
 		return skip(CodeReverted, fmt.Sprintf("revision %s was reverted: %s; roll out a new revision to try again", w.Revision, w.Reason))
 	}
@@ -212,38 +270,59 @@ func Decide(in Input) Result {
 	}
 
 	tmpl := corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: pod.Labels, Annotations: pod.Annotations}, Spec: pod.Spec}
-	containers := readiness.Analyze(readiness.Input{
-		Template: tmpl, WorkloadAnnotations: in.WorkloadAnnotations, NamespaceLabels: in.NamespaceLabels,
-		Injectors: in.Injectors, InjectorsChecked: in.InjectorsChecked, Lookup: in.Lookup, LookupAll: in.LookupAll,
-	})
-	for _, c := range containers {
+	analyze := func(lookup readiness.Lookup, lookupAll readiness.LookupAll) []readiness.Container {
+		return readiness.Analyze(readiness.Input{
+			Template: tmpl, WorkloadAnnotations: in.WorkloadAnnotations, NamespaceLabels: in.NamespaceLabels, NamespaceAnnotations: in.NamespaceAnnotations,
+			Injectors: in.Injectors, InjectorsChecked: len(in.Injectors) > 0 || in.InjectorsChecked, Lookup: lookup, LookupAll: lookupAll,
+		})
+	}
+	// First without lookups: only what the pod itself says may be quoted.
+	for _, c := range analyze(nil, nil) {
 		if len(c.Agents) > 0 {
 			a := c.Agents[0]
 			return skip(CodeAgentPresent, fmt.Sprintf("container %s already loads a %s %s agent (%s)", c.Name, a.Vendor, a.Language, a.Evidence))
 		}
+	}
+	containers := analyze(in.Lookup, in.LookupAll)
+	for _, c := range containers {
+		if len(c.Agents) > 0 {
+			return agentFromLookup(c.Name)
+		}
 		if len(c.SelectedBy) > 0 {
 			return skip(CodeInjectorPresent, fmt.Sprintf("container %s is selected by injector webhook %s", c.Name, strings.Join(c.SelectedBy, ", ")))
 		}
+	}
+	out := Result{Injected: true, Code: CodeInjected, Mode: mode, containers: map[string]corev1.Container{}}
+	if !in.InjectorsChecked {
+		for _, c := range containers {
+			for _, r := range c.Requests {
+				if r.Vendor != "collectorctrl" {
+					return skip(CodeInjectorsUnknown, fmt.Sprintf("%s asks for a %s agent, and the injector webhooks could not be read to see whether one is added", r.Via, r.Vendor))
+				}
+			}
+		}
+		out.Notes = append(out.Notes, NoteInjectorsNotChecked)
 	}
 
 	targets, note, res := pickContainers(pod, containers)
 	if res != nil {
 		return *res
 	}
-	out := Result{Injected: true, Code: CodeInjected, Mode: mode, javaToolOptions: map[string]string{}}
 	if note != "" {
 		out.Notes = append(out.Notes, note)
 	}
-	flags := "-javaagent:" + AgentJar
-	if extra := strings.TrimSpace(in.Profile.Spec.Java.ExtraOptions); extra != "" {
-		flags += " " + extra
+	if pod.Spec.OS != nil && pod.Spec.OS.Name == corev1.Windows || pod.Spec.NodeSelector[corev1.LabelOSStable] == "windows" {
+		return skip(CodeUnsupportedOS, "the Java agent image does not run on Windows nodes")
+	}
+	if clash := collision(pod, targets); clash != "" {
+		return skip(CodeNameCollision, clash)
 	}
 	seen := map[string]bool{}
 	picked := make([]string, 0, len(targets))
 	for _, target := range targets {
 		// One container that cannot be instrumented safely skips the whole
 		// pod: a half-instrumented pod would look like a success.
-		base, notes, failed := baseJavaToolOptions(pod, target, in)
+		prepared, notes, failed := prepare(target, in, len(targets) > 1)
 		if failed != nil {
 			return *failed
 		}
@@ -252,11 +331,8 @@ func Decide(in Input) Result {
 				seen[n] = true
 				out.Notes = append(out.Notes, n)
 			}
-			if n == NoteConfigMapInlined {
-				out.replaceConfigMapEnv = true
-			}
 		}
-		out.javaToolOptions[target.Name] = strings.TrimSpace(strings.TrimSpace(base) + " " + flags)
+		out.containers[target.Name] = prepared
 		picked = append(picked, target.Name)
 	}
 	out.Container = strings.Join(picked, ", ")
@@ -266,6 +342,49 @@ func Decide(in Input) Result {
 		out.Reason = "OpenTelemetry Java agent added to container " + out.Container
 	}
 	return out
+}
+
+// agentFromLookup does not say which agent, from which value: see the package
+// comment.
+func agentFromLookup(container string) Result {
+	return skip(CodeAgentPresent, fmt.Sprintf("container %s already loads an APM agent through a value from outside the pod spec", container))
+}
+
+// collision describes the first name in the pod that the injection needs for
+// itself; "" when there is none. The API server would reject the pod, or the
+// injection would change what the name means to the application.
+func collision(pod *corev1.Pod, targets []corev1.Container) string {
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == VolumeName {
+			return "the pod already has a volume named " + VolumeName
+		}
+	}
+	for _, c := range pod.Spec.Containers {
+		if c.Name == InitContainerName {
+			return "the pod already has a container named " + InitContainerName
+		}
+	}
+	for _, c := range targets {
+		paths := make([]string, 0, len(c.VolumeMounts)+len(c.VolumeDevices))
+		for _, m := range c.VolumeMounts {
+			paths = append(paths, m.MountPath)
+		}
+		for _, d := range c.VolumeDevices {
+			paths = append(paths, d.DevicePath)
+		}
+		for _, p := range paths {
+			p = path.Clean(p)
+			if p == MountPath || strings.HasPrefix(p, MountPath+"/") || strings.HasPrefix(MountPath, p+"/") {
+				return fmt.Sprintf("container %s already mounts %s, which overlaps %s", c.Name, p, MountPath)
+			}
+		}
+		for _, e := range c.Env {
+			if e.Name == podNameEnv || e.Name == launcherHelper || e.Name == attributesHelper {
+				return fmt.Sprintf("container %s already defines %s", c.Name, e.Name)
+			}
+		}
+	}
+	return ""
 }
 
 // pickContainers chooses the application containers: the annotated ones
@@ -333,72 +452,142 @@ func names(cs []readiness.Container) string {
 	return strings.Join(out, ", ")
 }
 
-// baseJavaToolOptions finds the JAVA_TOOL_OPTIONS the process would have had
-// without the agent, so the agent is appended rather than replacing it.
-func baseJavaToolOptions(pod *corev1.Pod, c corev1.Container, in Input) (string, []string, *Result) {
-	var notes []string
-	force := strings.EqualFold(strings.TrimSpace(pod.Annotations[AnnotationForce]), "true")
-	for _, e := range c.Env {
-		if e.Name != "JAVA_TOOL_OPTIONS" {
+// prepare returns the container with the agent: mount, launcher flag and OTel
+// settings the application does not have itself.
+func prepare(c corev1.Container, in Input, shared bool) (corev1.Container, []string, *Result) {
+	env := resolveEnv(c, in.Lookup, in.LookupAll)
+	before, base, notes, failed := launcherBase(c, env, in)
+	if failed != nil {
+		return c, nil, failed
+	}
+	out := *c.DeepCopy()
+	out.VolumeMounts = append(out.VolumeMounts, corev1.VolumeMount{Name: VolumeName, MountPath: MountPath, ReadOnly: true})
+	flags := "-javaagent:" + AgentJar
+	if extra := strings.TrimSpace(in.Profile.Spec.Java.ExtraOptions); extra != "" {
+		flags += " " + extra
+	}
+	setEnv(&out, launcherEnv, strings.TrimSpace(strings.TrimSpace(base)+" "+flags), before...)
+
+	settings, note := otelEnv(in, c, env, shared)
+	if note != "" {
+		notes = append(notes, note)
+	}
+	for _, e := range settings {
+		if e.Name == attributesEnv {
+			carried, value := mergeAttributes(c, env, e.Value)
+			setEnv(&out, attributesEnv, value, append([]corev1.EnvVar{
+				{Name: podNameEnv, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+			}, carried...)...)
 			continue
 		}
-		if e.ValueFrom == nil {
-			return e.Value, notes, nil
-		}
+		out.Env = append(out.Env, e)
+	}
+	return out, notes, nil
+}
+
+// launcherBase finds the JAVA_TOOL_OPTIONS the process would have had without
+// the agent, so the agent is appended rather than replacing it: an expression
+// for the value, and the entries that must come before it.
+func launcherBase(c corev1.Container, env map[string]resolved, in Input) ([]corev1.EnvVar, string, []string, *Result) {
+	var notes []string
+	unreadable := func(code, format string, args ...any) ([]corev1.EnvVar, string, []string, *Result) {
+		r := skip(code, fmt.Sprintf(format, args...))
+		return nil, "", nil, &r
+	}
+	force := strings.EqualFold(strings.TrimSpace(in.Pod.Annotations[AnnotationForce]), "true")
+	entry, n := envEntry(c, launcherEnv)
+	current, isSet := env[launcherEnv]
+	switch {
+	case n > 1:
+		return unreadable(CodeLauncherUnreadable, "JAVA_TOOL_OPTIONS is defined %d times", n)
+	case entry == nil || entry.ValueFrom == nil:
+	case entry.ValueFrom.ConfigMapKeyRef != nil:
+		ref := entry.ValueFrom.ConfigMapKeyRef
 		switch {
-		case e.ValueFrom.ConfigMapKeyRef != nil:
-			ref := e.ValueFrom.ConfigMapKeyRef
-			if in.Lookup != nil {
-				if v, ok := in.Lookup(ref.Name, ref.Key); ok {
-					return v, append(notes, NoteConfigMapInlined), nil
+		case !isSet || current.known:
+			notes = append(notes, NoteConfigMapMerged)
+		case force:
+			notes = append(notes, NoteConfigMapForced)
+		default:
+			return unreadable(CodeLauncherUnreadable, "JAVA_TOOL_OPTIONS comes from ConfigMap %s key %s, which could not be read", ref.Name, ref.Key)
+		}
+	case entry.ValueFrom.SecretKeyRef != nil:
+		return unreadable(CodeLauncherUnreadable, "JAVA_TOOL_OPTIONS comes from Secret %s; the operator does not read Secrets, so it cannot tell whether an agent is loaded", entry.ValueFrom.SecretKeyRef.Name)
+	default:
+		return unreadable(CodeLauncherUnreadable, "JAVA_TOOL_OPTIONS comes from a field or resource reference, which cannot be merged")
+	}
+	// The readiness analysis looks at values as written; this one after $(VAR)
+	// expansion.
+	for _, name := range []string{launcherEnv, "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVA_OPTS"} {
+		if hasAgentFlag(env[name].text) {
+			r := agentFromLookup(c.Name)
+			return nil, "", nil, &r
+		}
+	}
+
+	// Nothing behind a definite explicit value can change it.
+	definite := entry != nil && (entry.ValueFrom == nil || !optional(entry.ValueFrom))
+	var secrets []string
+	otelSecret := false
+	for _, src := range c.EnvFrom {
+		launcher := !definite && envFromKey(src.Prefix, launcherEnv) != ""
+		otel := strings.HasPrefix(src.Prefix, "OTEL_") || strings.HasPrefix("OTEL_", src.Prefix)
+		switch {
+		case src.SecretRef != nil:
+			if launcher {
+				secrets = append(secrets, src.SecretRef.Name)
+			}
+			otelSecret = otelSecret || otel
+		case src.ConfigMapRef != nil && (launcher || otel):
+			if o := src.ConfigMapRef.Optional; o != nil && *o {
+				continue // may be missing; its flags are carried in case it appears
+			}
+			if in.LookupAll != nil {
+				if _, ok := in.LookupAll(src.ConfigMapRef.Name); ok {
+					continue
 				}
 			}
-			r := skip(CodeLauncherUnreadable, fmt.Sprintf("JAVA_TOOL_OPTIONS comes from ConfigMap %s key %s, which could not be read", ref.Name, ref.Key))
-			return "", nil, &r
-		case e.ValueFrom.SecretKeyRef != nil:
-			r := skip(CodeLauncherUnreadable, fmt.Sprintf("JAVA_TOOL_OPTIONS comes from Secret %s; the operator does not read Secrets, so it cannot merge the agent flag", e.ValueFrom.SecretKeyRef.Name))
-			return "", nil, &r
-		default:
-			r := skip(CodeLauncherUnreadable, "JAVA_TOOL_OPTIONS comes from a field or resource reference, which cannot be merged")
-			return "", nil, &r
+			if !force {
+				return unreadable(CodeLauncherUnreadable, "envFrom ConfigMap %s could not be read; it may set JAVA_TOOL_OPTIONS or OTEL_* variables", src.ConfigMapRef.Name)
+			}
+			notes = append(notes, NoteConfigMapForced)
 		}
-	}
-	// envFrom: a ConfigMap value is readable; a Secret might set it and cannot be read.
-	var secrets []string
-	for _, src := range c.EnvFrom {
-		if src.SecretRef != nil {
-			secrets = append(secrets, src.SecretRef.Name)
-		}
-	}
-	if len(secrets) > 0 && !force {
-		r := skip(CodeLauncherUnreadable, fmt.Sprintf("envFrom Secret %s may set JAVA_TOOL_OPTIONS; the operator does not read Secrets. Set %s=true after confirming it does not", strings.Join(secrets, ", "), AnnotationForce))
-		return "", nil, &r
 	}
 	if len(secrets) > 0 {
+		if !force {
+			return unreadable(CodeLauncherUnreadable, "envFrom Secret %s may set JAVA_TOOL_OPTIONS; the operator does not read Secrets. Set %s=true after confirming it does not", strings.Join(secrets, ", "), AnnotationForce)
+		}
 		notes = append(notes, NoteEnvFromSecretForce)
 	}
-	for _, src := range c.EnvFrom {
-		if src.ConfigMapRef == nil || in.LookupAll == nil {
-			continue
-		}
-		if data, ok := in.LookupAll(src.ConfigMapRef.Name); ok {
-			if v, ok := data[src.Prefix+"JAVA_TOOL_OPTIONS"]; ok && src.Prefix == "" {
-				return v, notes, nil
+	if otelSecret {
+		notes = append(notes, NoteEnvFromSecretOTel)
+	}
+
+	// Nothing in the pod spec: the image may still set it.
+	fallback := ""
+	if !definite && !isSet {
+		if in.ImageEnv == nil {
+			notes = append(notes, NoteImageEnvNotChecked)
+		} else {
+			v, found, err := in.ImageEnv(c.Image, launcherEnv)
+			switch {
+			case err != nil && force:
+				notes = append(notes, NoteImageEnvUnreadable)
+			case errors.Is(err, ErrImageEnvPrivate):
+				return unreadable(CodeLauncherUnreadable, "the private image of container %s sets JAVA_TOOL_OPTIONS, which the operator does not copy to the pod; set the same value in the pod template", c.Name)
+			case err != nil:
+				return unreadable(CodeImageEnvUnreadable, "the image configuration of container %s could not be read, so JVM flags in the image would be lost; a new pod tries again", c.Name)
+			case found && hasAgentFlag(v):
+				r := agentFromLookup(c.Name)
+				return nil, "", nil, &r
+			case found:
+				fallback = escape(v)
+				notes = append(notes, NoteImageEnvMerged)
 			}
 		}
 	}
-	// Nothing in the pod spec: the image may still set it.
-	if in.ImageEnv == nil {
-		return "", append(notes, NoteImageEnvNotChecked), nil
-	}
-	v, found, err := in.ImageEnv(c.Image, "JAVA_TOOL_OPTIONS")
-	switch {
-	case err != nil:
-		return "", append(notes, NoteImageEnvUnreadable), nil
-	case found:
-		return v, append(notes, NoteImageEnvMerged), nil
-	}
-	return "", notes, nil
+	before, base := carry(c, launcherEnv, launcherHelper, fallback)
+	return before, base, notes, nil
 }
 
 // Apply records the decision on the pod and, when injected, adds the agent.
@@ -409,12 +598,12 @@ func Apply(pod *corev1.Pod, in Input, res Result) {
 	if pod.Labels == nil {
 		pod.Labels = map[string]string{}
 	}
-	if res.Code == CodeAlreadyInjected {
+	if res.Code == CodeAlreadyInjected || AlreadyInjected(pod) {
 		return // never rewrite the markers of a pod this operator already changed
 	}
 	if !res.Injected {
 		pod.Annotations[v1.AnnotationInstrumentationStatus] = "skipped"
-		pod.Annotations[v1.AnnotationInstrumentationReason] = res.Code + ": " + res.Reason
+		pod.Annotations[v1.AnnotationInstrumentationReason] = reasonText(res.Code + ": " + res.Reason)
 		return
 	}
 	profile := in.Profile
@@ -431,129 +620,171 @@ func Apply(pod *corev1.Pod, in Input, res Result) {
 		sort.Strings(notes)
 		reason += " (" + strings.Join(notes, ", ") + ")"
 	}
-	pod.Annotations[v1.AnnotationInstrumentationReason] = reason
+	pod.Annotations[v1.AnnotationInstrumentationReason] = reasonText(reason)
 
 	// Volume and init container that copies the agent.
-	hasVolume := false
-	for _, v := range pod.Spec.Volumes {
-		if v.Name == VolumeName {
-			hasVolume = true
-		}
-	}
-	if !hasVolume {
-		limit := resource.MustParse("256Mi")
-		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: VolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: &limit}}})
-	}
-	var targets []*corev1.Container
+	limit := resource.MustParse("256Mi")
+	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: VolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: &limit}}})
+	var first *corev1.Container
 	for i := range pod.Spec.Containers {
-		if _, ok := res.javaToolOptions[pod.Spec.Containers[i].Name]; ok {
-			targets = append(targets, &pod.Spec.Containers[i])
+		if c, ok := res.containers[pod.Spec.Containers[i].Name]; ok {
+			pod.Spec.Containers[i] = c
+			if first == nil {
+				first = &pod.Spec.Containers[i]
+			}
 		}
-	}
-	if len(targets) == 0 {
-		return
 	}
 	image := profile.Spec.Java.Image
 	if image == "" {
 		image = DefaultJavaImage
 	}
-	init := corev1.Container{
+	pod.Spec.InitContainers = append(pod.Spec.InitContainers, corev1.Container{
 		Name: InitContainerName, Image: image,
-		Command:      []string{"cp", "/javaagent.jar", AgentJar},
-		VolumeMounts: []corev1.VolumeMount{{Name: VolumeName, MountPath: MountPath}},
-		Resources:    initResources(profile.Spec.Java.Resources),
-	}
-	if sc := targets[0].SecurityContext; sc != nil {
-		init.SecurityContext = sc.DeepCopy()
-	}
-	hasInit := false
-	for _, ic := range pod.Spec.InitContainers {
-		if ic.Name == InitContainerName {
-			hasInit = true
-		}
-	}
-	if !hasInit {
-		pod.Spec.InitContainers = append(pod.Spec.InitContainers, init)
-	}
-
-	// Each application container: mount, launcher flag, OTel settings.
-	for _, target := range targets {
-		opts := res.javaToolOptions[target.Name]
-		hasMount := false
-		for _, m := range target.VolumeMounts {
-			if m.Name == VolumeName {
-				hasMount = true
-			}
-		}
-		if !hasMount {
-			target.VolumeMounts = append(target.VolumeMounts, corev1.VolumeMount{Name: VolumeName, MountPath: MountPath, ReadOnly: true})
-		}
-		set := false
-		for i := range target.Env {
-			if target.Env[i].Name == "JAVA_TOOL_OPTIONS" {
-				target.Env[i] = corev1.EnvVar{Name: "JAVA_TOOL_OPTIONS", Value: opts}
-				set = true
-			}
-		}
-		if !set {
-			target.Env = append(target.Env, corev1.EnvVar{Name: "JAVA_TOOL_OPTIONS", Value: opts})
-		}
-
-		defaults := otelEnv(in, target.Name, len(targets) > 1)
-		have := map[string]bool{}
-		for _, e := range target.Env {
-			have[e.Name] = true
-		}
-		for _, e := range defaults {
-			if !have[e.Name] {
-				target.Env = append(target.Env, e)
-				have[e.Name] = true
-			}
-		}
-		for _, e := range profile.Spec.Env {
-			if !have[e.Name] {
-				target.Env = append(target.Env, *e.DeepCopy())
-				have[e.Name] = true
-			}
-		}
-	}
+		Command:         []string{"cp", "/javaagent.jar", AgentJar},
+		VolumeMounts:    []corev1.VolumeMount{{Name: VolumeName, MountPath: MountPath}},
+		Resources:       initResources(pod, profile.Spec.Java.Resources, first.Resources),
+		SecurityContext: initSecurityContext(pod, first.SecurityContext, in.NamespaceAnnotations),
+	})
 }
 
-func initResources(r corev1.ResourceRequirements) corev1.ResourceRequirements {
-	if len(r.Limits) > 0 || len(r.Requests) > 0 {
-		return *r.DeepCopy()
+// reasonText keeps a reason on one line and within the 512 bytes the server
+// accepts.
+func reasonText(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 500 {
+		s = strings.ToValidUTF8(s[:497], "") + "..."
 	}
-	return corev1.ResourceRequirements{
-		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10m"), corev1.ResourceMemory: resource.MustParse("32Mi")},
-		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
-	}
+	return s
 }
 
-// otelEnv builds the SDK settings: exporter, service name, resource
-// attributes (Kubernetes first, then the profile's), propagators, sampler.
+var initResourceNames = []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage}
+
+// initResources gives the init container the application container's requests
+// and limits. LimitRange defaults are already in there, so they pass whatever
+// the namespace demands, and the pod keeps its quality of service class. An
+// application without any gets an init container without any (unless the
+// profile says otherwise): a best-effort pod that became burstable could fall
+// under a ResourceQuota its other containers do not meet.
+func initResources(pod *corev1.Pod, profile, app corev1.ResourceRequirements) corev1.ResourceRequirements {
+	pick := func(from corev1.ResourceList) corev1.ResourceList {
+		var out corev1.ResourceList
+		for _, name := range initResourceNames {
+			if q, ok := from[name]; ok {
+				if out == nil {
+					out = corev1.ResourceList{}
+				}
+				out[name] = q.DeepCopy()
+			}
+		}
+		return out
+	}
+	out := corev1.ResourceRequirements{Requests: pick(app.Requests), Limits: pick(app.Limits)}
+	if out.Requests == nil && out.Limits == nil && pod.Spec.Resources == nil {
+		out = corev1.ResourceRequirements{Requests: pick(profile.Requests), Limits: pick(profile.Limits)}
+	}
+	return out
+}
+
+// Annotations OpenShift uses when it assigns user IDs.
+const (
+	openShiftUIDRange = "openshift.io/sa.scc.uid-range"
+	openShiftSCC      = "openshift.io/scc"
+)
+
+// initSecurityContext is what copying one file needs: the application's user,
+// so that Pod Security and OpenShift accept the init container where they
+// accept the application, and nothing else of its rights.
+func initSecurityContext(pod *corev1.Pod, app *corev1.SecurityContext, nsAnnotations map[string]string) *corev1.SecurityContext {
+	yes, no := true, false
+	out := &corev1.SecurityContext{
+		Privileged: &no, AllowPrivilegeEscalation: &no, ReadOnlyRootFilesystem: &yes,
+		Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+	}
+	var user *int64
+	var nonRoot *bool
+	if sc := pod.Spec.SecurityContext; sc != nil {
+		user, nonRoot = sc.RunAsUser, sc.RunAsNonRoot
+	}
+	if app != nil {
+		app = app.DeepCopy()
+		out.RunAsUser, out.RunAsGroup, out.RunAsNonRoot, out.SeccompProfile = app.RunAsUser, app.RunAsGroup, app.RunAsNonRoot, app.SeccompProfile
+		if app.RunAsUser != nil {
+			user = app.RunAsUser
+		}
+		if app.RunAsNonRoot != nil {
+			nonRoot = app.RunAsNonRoot
+		}
+	}
+	// OpenShift assigns a user from the namespace's range and rejects others.
+	// It does so before it calls webhooks: a pod that has its SCC and still no
+	// user runs under one that assigns none, such as nonroot-v2.
+	assignsUser := nsAnnotations[openShiftUIDRange] != "" && pod.Annotations[openShiftSCC] == ""
+	if user == nil && nonRoot != nil && *nonRoot && !assignsUser {
+		id := agentUser
+		out.RunAsUser = &id
+	}
+	return out
+}
+
+// otelEnv builds the SDK settings the application does not have itself:
+// exporter, service name, resource attributes (Kubernetes first, then the
+// profile's), propagators, sampler and the profile's extra variables. env is
+// the application's environment.
 //
 // shared is true when several containers of the pod are instrumented: each
 // then reports as its own service, named after the workload and the container.
-func otelEnv(in Input, container string, shared bool) []corev1.EnvVar {
+func otelEnv(in Input, c corev1.Container, env map[string]resolved, shared bool) ([]corev1.EnvVar, string) {
 	spec := in.Profile.Spec
+	have := map[string]bool{}
+	for name := range env {
+		have[name] = true
+	}
+	for _, e := range c.Env {
+		have[e.Name] = true
+	}
+	ownEndpoint, ownSampler := have[endpointEnv], have[samplerEnv]
+	var out []corev1.EnvVar
+	add := func(e corev1.EnvVar) {
+		// Settings that belong together stay together: protocol and headers
+		// of the profile are wrong for the application's own endpoint.
+		if have[e.Name] || (ownEndpoint && strings.HasPrefix(e.Name, "OTEL_EXPORTER_OTLP_")) || (ownSampler && e.Name == samplerEnv+"_ARG") {
+			return
+		}
+		have[e.Name] = true
+		out = append(out, e)
+	}
+
 	protocol := spec.Exporter.Protocol
 	if protocol == "" {
 		protocol = "http/protobuf"
 	}
 	service := in.Workload.Name
 	if shared {
-		service += "-" + container
+		service += "-" + c.Name
 	}
-	out := []corev1.EnvVar{
-		{Name: podNameEnv, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
-		{Name: "OTEL_EXPORTER_OTLP_ENDPOINT", Value: spec.Exporter.Endpoint},
-		{Name: "OTEL_EXPORTER_OTLP_PROTOCOL", Value: protocol},
-		{Name: "OTEL_SERVICE_NAME", Value: service},
+	add(corev1.EnvVar{Name: endpointEnv, Value: spec.Exporter.Endpoint})
+	add(corev1.EnvVar{Name: "OTEL_EXPORTER_OTLP_PROTOCOL", Value: protocol})
+	// OTEL_SERVICE_NAME would win over a service.name the application has in
+	// its attributes.
+	note := ""
+	own, complete := map[string]bool{}, true
+	if have[attributesEnv] {
+		if v, ok := env[attributesEnv]; ok {
+			own, complete = attributeKeys(v)
+		}
 	}
+	switch {
+	case own["service.name"]:
+	case !complete && !have["OTEL_SERVICE_NAME"]:
+		note = NoteServiceNameUnread
+	default:
+		add(corev1.EnvVar{Name: "OTEL_SERVICE_NAME", Value: service})
+	}
+
 	attrs := []string{
 		"k8s.namespace.name=" + in.Namespace,
 		"k8s.pod.name=$(" + podNameEnv + ")",
-		"k8s.container.name=" + container,
+		"k8s.container.name=" + c.Name,
 	}
 	switch in.Workload.Kind {
 	case "Deployment":
@@ -571,15 +802,60 @@ func otelEnv(in Input, container string, shared bool) []corev1.EnvVar {
 	for _, k := range keys {
 		attrs = append(attrs, k+"="+spec.ResourceAttributes[k])
 	}
-	out = append(out, corev1.EnvVar{Name: "OTEL_RESOURCE_ATTRIBUTES", Value: strings.Join(attrs, ",")})
+	// The one variable that is merged rather than left alone.
+	have[attributesEnv] = true
+	out = append(out, corev1.EnvVar{Name: attributesEnv, Value: strings.Join(attrs, ",")})
 	if len(spec.Propagators) > 0 {
-		out = append(out, corev1.EnvVar{Name: "OTEL_PROPAGATORS", Value: strings.Join(spec.Propagators, ",")})
+		add(corev1.EnvVar{Name: "OTEL_PROPAGATORS", Value: strings.Join(spec.Propagators, ",")})
 	}
 	if spec.Sampler != nil && spec.Sampler.Type != "" {
-		out = append(out, corev1.EnvVar{Name: "OTEL_TRACES_SAMPLER", Value: spec.Sampler.Type})
+		add(corev1.EnvVar{Name: samplerEnv, Value: spec.Sampler.Type})
 		if spec.Sampler.Argument != "" {
-			out = append(out, corev1.EnvVar{Name: "OTEL_TRACES_SAMPLER_ARG", Value: spec.Sampler.Argument})
+			add(corev1.EnvVar{Name: samplerEnv + "_ARG", Value: spec.Sampler.Argument})
 		}
 	}
-	return out
+	have[launcherEnv] = true
+	for _, e := range spec.Env {
+		if strings.HasPrefix(e.Name, helperPrefix) {
+			continue
+		}
+		e = *e.DeepCopy()
+		// The profile's author does not know whether the Secret or ConfigMap
+		// exists in this namespace; without optional the pod would not start.
+		if src := e.ValueFrom; src != nil {
+			yes := true
+			if src.ConfigMapKeyRef != nil {
+				src.ConfigMapKeyRef.Optional = &yes
+			}
+			if src.SecretKeyRef != nil {
+				src.SecretKeyRef.Optional = &yes
+			}
+		}
+		add(e)
+	}
+	return out, note
+}
+
+// mergeAttributes puts the application's own resource attributes behind the
+// operator's: where a key appears twice, the SDK takes the last.
+func mergeAttributes(c corev1.Container, env map[string]resolved, attrs string) ([]corev1.EnvVar, string) {
+	entry, n := envEntry(c, attributesEnv)
+	if _, isSet := env[attributesEnv]; !isSet && n == 0 {
+		return nil, attrs
+	}
+	before, own := carry(c, attributesEnv, attributesHelper, "")
+	if entry != nil && entry.ValueFrom == nil {
+		// Repeated keys are left out as far as the pod spec itself shows them.
+		// Not from the expanded value: attrs has text of the request, so what
+		// is left out would confirm guesses of a looked-up value.
+		keys, _ := attributeKeys(resolved{text: entry.Value})
+		var kept []string
+		for _, pair := range strings.Split(attrs, ",") {
+			if k, _, _ := strings.Cut(pair, "="); !keys[k] {
+				kept = append(kept, pair)
+			}
+		}
+		attrs = strings.Join(kept, ",")
+	}
+	return before, strings.Trim(attrs+","+strings.TrimSpace(own), ",")
 }

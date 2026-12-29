@@ -5,7 +5,7 @@
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/CollectorCtrl/CollectorCtrl-K8s-Operator/badge)](https://scorecard.dev/viewer/?uri=github.com/CollectorCtrl/CollectorCtrl-K8s-Operator)
 [![Release](https://img.shields.io/github/v/release/CollectorCtrl/CollectorCtrl-K8s-Operator?include_prereleases&sort=semver)](https://github.com/CollectorCtrl/CollectorCtrl-K8s-Operator/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-![Helm chart](https://img.shields.io/badge/helm%20chart-0.5.0-0f1689)
+![Helm chart](https://img.shields.io/badge/helm%20chart-0.5.1-0f1689)
 ![Kubernetes](https://img.shields.io/badge/tested%20on-kubernetes%201.33%20%7C%201.37-326ce5)
 
 **See every OpenTelemetry Collector in your clusters, whatever vendor chart deployed it, without handing over control.**
@@ -20,8 +20,10 @@ operator never changes them. When you are ready, it can **add the OpenTelemetry 
 workloads you opt in, one canary pod first, with your JVM flags preserved and an automatic revert.
 
 > **Status: 0.9.** Observation is read-only: the operator never writes to collector workloads or ConfigMaps.
-> Java auto-instrumentation is off by default and opt-in per workload; it changes new pods only, through an
-> admission webhook that can never block a pod start. See the [roadmap](#roadmap) for what comes next.
+> Java auto-instrumentation is off by default and opt-in per workload; it changes new pods only. It is designed not to
+> block pods, but an opted-in pod does depend on the agent image being pullable
+> ([what can still stop a pod](docs/auto-instrumentation.md#what-can-still-stop-a-pod)). See the
+> [roadmap](#roadmap) for what comes next.
 
 ---
 
@@ -91,8 +93,9 @@ flowchart TB
     gw -. "OTLP / vendor protocol" .-> backend
 ```
 
-1. **Watch.** The operator watches Deployments, DaemonSets and StatefulSets through the Kubernetes API. It is
-   read-only: the only object it ever writes is the `status` of its own `CollectorMonitor` resources.
+1. **Watch.** The operator watches Deployments, DaemonSets and StatefulSets through the Kubernetes API. Observation is
+   read-only: the only object it writes is the `status` of its own `CollectorMonitor` resources. What it may change
+   once you enable [Java auto-instrumentation](#java-auto-instrumentation) is listed in [SECURITY.md](SECURITY.md).
 2. **Discover.** Every minute it lists workloads whose container **image** names a collector distribution and
    reports them as *candidates*. Nothing else is read from a workload until it opts in.
 3. **Analyse.** For opted-in collectors it finds the collector container, the mounted ConfigMap and key, and the
@@ -173,8 +176,7 @@ role-specific components. Override a wrong guess with the `collectorctrl.io/role
 
 ## Instrumentation readiness
 
-Before CollectorCtrl ever injects an OpenTelemetry agent (planned for 0.9), you need to know what is already
-there. Every application Deployment, StatefulSet and DaemonSet (collectors, service-mesh proxies and log shippers
+Before CollectorCtrl injects an OpenTelemetry agent, you need to know what is already there. Every application Deployment, StatefulSet and DaemonSet (collectors, service-mesh proxies and log shippers
 are left out) gets a verdict:
 
 | Verdict | Meaning |
@@ -237,18 +239,24 @@ spec:
 - **OpenTelemetry only, never twice.** The webhook runs the readiness analysis on every pod it sees and leaves the
   pod alone, with a stated reason, when any vendor's agent is loaded or another injector webhook selects it.
 - **Your JVM flags stay.** `JAVA_TOOL_OPTIONS` from the pod spec or a ConfigMap is extended, not replaced. Allow the
-  registry read (`registry.readImageConfig: true`) and flags baked into the image are kept too.
+  registry read (`registry.readImageConfig: true`) and flags baked into a public image are kept too; where flags would
+  be lost, the pod is left alone.
 - **Canary and revert.** One pod per workload revision first. If it crash-loops, the revision is reverted, the pod
   replaced by one without the agent, and the reason recorded. Nothing running is ever modified in place.
-- **Fails open.** The webhook is `failurePolicy: Ignore` with a 5 s timeout and always answers *allowed*; the
-  operator manages its own certificate. Off by default (`instrumentation.enabled=true` turns it on).
+- **Designed not to block pods.** The webhook is `failurePolicy: Ignore` with a 5 s timeout and always answers
+  *allowed*, so pods start without the agent when the operator is down. A pod that did get the agent has one more
+  init container: if the **agent image cannot be pulled**, that pod does not start. A canary in this state is
+  reverted; with `"true"` it stays until you fix the image or remove the label. Try a canary first, and mirror the
+  image if nodes cannot reach `ghcr.io`.
+- **Off by default.** `instrumentation.enabled=true` turns it on (cluster-wide installs only), and
+  [Turn it off](docs/auto-instrumentation.md#turn-it-off) describes the way back.
 
 Every decision is on the pod (`collectorctrl.io/instrumentation-status`, `-reason`) and in the readiness report.
 Read [docs/auto-instrumentation.md](docs/auto-instrumentation.md) for the rules, codes and permissions.
 
 ## Quick start
 
-**You need:** Kubernetes 1.30+ (1.33 and 1.37 tested), Helm 3.8+, a CollectorCtrl server reachable from the cluster over `wss://` with a
+**You need:** Kubernetes 1.30+ (1.33 and 1.37 tested), Helm 3.8+ (3.14+ for the upgrade commands), a CollectorCtrl server reachable from the cluster over `wss://` with a
 certificate the operator trusts, and an **Agent Enrollment** token (`cce_…`) from
 *Settings → API Tokens → Agent Enrollment*.
 
@@ -260,7 +268,7 @@ kubectl -n collectorctrl-operator create secret generic collectorctrl-auth \
 
 # 2. Install the operator (signed OCI chart; see docs/verifying.md)
 helm upgrade --install collectorctrl-operator oci://ghcr.io/collectorctrl/charts/collectorctrl-operator \
-  --version 0.5.0 --namespace collectorctrl-operator \
+  --version 0.5.1 --namespace collectorctrl-operator \
   --set opamp.server=wss://collectorctrl.example.com:4320/v1/opamp \
   --set opamp.enrollmentSecret=collectorctrl-auth \
   --set clusterName=prod-eu
@@ -275,7 +283,8 @@ collector you opt in.
 
 To install from a checkout instead, use `./helm-charts/collectorctrl-operator` as the chart. Private CA,
 namespace-scoped installs, OpenShift, raw manifests, upgrades and credential recovery are covered in
-[docs/installation.md](docs/installation.md).
+[docs/installation.md](docs/installation.md). The default memory limit fits about 5,000 pods in the cluster; see
+[sizing](docs/installation.md#sizing) for larger ones.
 
 ## Opt in a collector
 
@@ -322,18 +331,19 @@ has created their workloads.
 
 ## Security
 
-- **Read-only.** RBAC grants `get/list/watch` on workloads, pods, ConfigMaps and Services, `get` on the `kube-system`
+- **Read-only observation.** By default RBAC grants `get/list/watch` on workloads, pods, ConfigMaps and Services, `get` on the `kube-system`
   namespace (for a stable cluster ID), and write access only to `CollectorMonitor` status. No Secrets unless you
   name them.
 - **Opt-in data flow.** Configuration content leaves the cluster only for collectors that set `report-config`.
   Unobserved workloads contribute only metadata and image names.
 - **Readiness without secrets.** The readiness report adds `list` on namespaces and mutating webhook
   configurations. It never reads Secrets or contacts registries, and sends launcher variables reduced to agent
-  paths and module names. Turn it off with `readiness.enabled=false`.
+  paths and module names. `OTEL_*` variables are sent with their values, except those whose name suggests a
+  credential; endpoints are reduced to scheme, host and port. Turn it off with `readiness.enabled=false`.
 - **Auto-instrumentation is opt-in and bounded.** Off by default. When on, the operator gains `instrumentations`
-  and their status, `get` on namespaces, `delete` on pods (auto revert only), and `get`/`update` on its own webhook
+  and their status, `get` on namespaces, `delete` and eviction of pods (auto revert only), and `get`/`update` on its own webhook
   configuration; registry credentials only for Secrets you name. It mutates new pods that carry the opt-in label,
-  never anything running, and the webhook can never block a pod start.
+  never anything running.
 - **Outbound only, verified TLS.** `wss://` only, certificate verification cannot be disabled, and the endpoint is
   pinned by the administrator. Server commands and connection changes are refused.
 - **Per-identity credentials** exchanged from the enrollment token and persisted on a dedicated volume.
@@ -359,7 +369,8 @@ The most used Helm values (full reference in [docs/configuration.md](docs/config
 | `instrumentation.enabled` | `false` | Java auto-instrumentation webhook and `Instrumentation` profiles |
 | `instrumentation.defaultProfile.*` | not created | A `default` profile with your OTLP `exporterEndpoint` |
 | `opampCAConfigMap` | `""` | ConfigMap with `ca.crt` for a private CA |
-| `rbac.clusterScoped` | `true` | `false` limits the operator to its own namespace |
+| `rbac.clusterScoped` | `true` | `false` limits the operator to its own namespace; not possible with `instrumentation.enabled=true` |
+| `resources.limits.memory` | `1Gi` | Raise it for more than about 5,000 pods ([sizing](docs/installation.md#sizing)) |
 | `credentialStorage.existingClaim` | `""` | Reuse a credential volume across reinstalls |
 | `image.tag` | chart `appVersion` | Pin a release; `main` tracks the main branch (testing only) |
 
@@ -378,7 +389,8 @@ The most used Helm values (full reference in [docs/configuration.md](docs/config
 - **Readiness is inference from Kubernetes objects.** Image `ENV` is not checked, Secrets are not read, and agents
   baked into an image without any trace in the manifest are not seen. Workloads without a running pod cannot show
   webhook-injected agents. A *Ready* verdict means nothing visible in Kubernetes is in the way.
-- **Auto-instrumentation is Java only** in 0.9 and acts on new pods. Two pods created in the same instant can both
+- **Auto-instrumentation is Java only** in 0.9, needs a cluster-wide install (`rbac.clusterScoped=true`) and acts on
+  new pods. Two pods created in the same instant can both
   become canaries. `JAVA_TOOL_OPTIONS` from a Secret cannot be merged, so such pods are skipped with a reason.
 
 ## Roadmap
@@ -400,7 +412,7 @@ and never injected where another agent or injector is already present.
 | [docs/architecture.md](docs/architecture.md) | Components, reconcile loops, identities, wire contracts, inference rules |
 | [docs/installation.md](docs/installation.md) | Prerequisites, Helm and raw-manifest installs, private CA, OpenShift, upgrades, credentials |
 | [docs/configuration.md](docs/configuration.md) | Helm values, environment variables, labels and annotations, `CollectorMonitor` and `Instrumentation` reference |
-| [docs/auto-instrumentation.md](docs/auto-instrumentation.md) | Java auto-instrumentation: profiles, opt-in, webhook rules, image `ENV`, canary and revert, permissions |
+| [docs/auto-instrumentation.md](docs/auto-instrumentation.md) | Java auto-instrumentation: profiles, opt-in, webhook rules, image `ENV`, canary and revert, what can stop a pod, turning it off, permissions |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Symptoms, causes and fixes |
 | [docs/development.md](docs/development.md) | Building, testing, vendor-chart fixtures, releasing |
 | [docs/verifying.md](docs/verifying.md) | Verifying image and chart signatures, SBOM and provenance |

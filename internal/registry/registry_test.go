@@ -6,11 +6,14 @@ package registry
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestParse(t *testing.T) {
@@ -177,5 +180,71 @@ func TestDockerConfigHostMatching(t *testing.T) {
 	}
 	if _, err := DockerConfig([]byte("{")); err == nil {
 		t.Error("invalid JSON accepted")
+	}
+}
+
+// RELI-8: a caller that runs out of time must not turn a slow registry into a
+// cached failure: the fetch finishes on its own and serves the next pod.
+func TestSlowRegistryIsNotCachedAsFailure(t *testing.T) {
+	inner, hits := fakeRegistry(t, false)
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		<-release
+		inner.Config.Handler.ServeHTTP(w, req)
+	}))
+	t.Cleanup(slow.Close)
+	image := strings.TrimPrefix(slow.URL, "http://") + "/acme/orders:single"
+	r := newTestReader(slow)
+
+	var wg sync.WaitGroup
+	for range 5 { // concurrent pods of one rollout share the fetch
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			if _, err := r.Config(ctx, image, nil); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("err = %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	close(release)
+	cfg, err := r.Config(context.Background(), image, nil)
+	if err != nil {
+		t.Fatalf("the slow answer was cached as a failure: %v", err)
+	}
+	if v, _ := cfg.Lookup("JAVA_TOOL_OPTIONS"); v != "-Xmx512m -XX:+UseG1GC" {
+		t.Errorf("JAVA_TOOL_OPTIONS = %q", v)
+	}
+	if n := hits.Load(); n != 3 { // challenge, manifest, config
+		t.Errorf("%d registry requests, want one shared fetch of 3", n)
+	}
+}
+
+// SECU-1: content that needed credentials is marked, and never served from the
+// cache to a caller without them.
+func TestCredentialedConfigIsMarkedAndKeptApart(t *testing.T) {
+	creds := func(host string) CredentialSource {
+		return func(h string) *Credentials {
+			if h != host {
+				return nil
+			}
+			return &Credentials{Username: "robot", Password: "s3cret"}
+		}
+	}
+	private, _ := fakeRegistry(t, true)
+	host := strings.TrimPrefix(private.URL, "http://")
+	r := newTestReader(private)
+	cfg, err := r.Config(context.Background(), host+"/acme/orders:2.1", creds(host))
+	if err != nil || !cfg.Private {
+		t.Fatalf("private image: %v %+v", err, cfg)
+	}
+	if _, err := r.Config(context.Background(), host+"/acme/orders:2.1", nil); err == nil {
+		t.Fatal("a caller without credentials was served the private config")
+	}
+	public, _ := fakeRegistry(t, false)
+	host = strings.TrimPrefix(public.URL, "http://")
+	cfg, err = newTestReader(public).Config(context.Background(), host+"/acme/orders:2.1", creds(host))
+	if err != nil || cfg.Private {
+		t.Fatalf("public image read with credentials configured: %v %+v", err, cfg)
 	}
 }

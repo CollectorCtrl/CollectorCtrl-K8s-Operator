@@ -121,7 +121,7 @@ func stackOf(m *v1.CollectorMonitor, w client.Object) (string, string) {
 func (r *CollectorMonitorReconciler) resolveExports(ctx context.Context, namespace string, endpoints []otelconfig.Endpoint) []opamp.ExportEdge {
 	out := make([]opamp.ExportEdge, 0, len(endpoints))
 	for _, ep := range endpoints {
-		edge := opamp.ExportEdge{Exporter: ep.Exporter, Endpoint: ep.Raw}
+		edge := opamp.ExportEdge{Exporter: ep.Exporter, Endpoint: ep.Address}
 		switch {
 		case ep.Unresolved:
 			edge.Target = targetUnresolved

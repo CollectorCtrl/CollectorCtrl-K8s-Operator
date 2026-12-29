@@ -12,6 +12,7 @@ to install the operator. Raw manifests for clusters without Helm are in [`deploy
 | Network | Pods can reach the server over `wss://` (default port 4320) and the Kubernetes API |
 | TLS | The server certificate is trusted by the image's system roots or by a CA you provide. Verification cannot be turned off |
 | Enrollment token | An **Agent Enrollment** token (`cce_…`) from **Settings → API Tokens → Agent Enrollment**. The cluster connection uses one enrollment and each observed collector one more; size its use limit accordingly |
+| Helm | 3.8 or later to install; 3.14 or later for the [upgrade](#upgrading) commands (`--reset-then-reuse-values`) |
 | Storage | A storage class that can provision a 128 Mi ReadWriteOnce volume for credentials |
 
 ## Install with Helm
@@ -22,7 +23,7 @@ kubectl -n collectorctrl-operator create secret generic collectorctrl-auth \
   --from-literal=enrollment-token=cce_YOUR_TOKEN
 
 helm upgrade --install collectorctrl-operator oci://ghcr.io/collectorctrl/charts/collectorctrl-operator \
-  --version 0.5.0 --namespace collectorctrl-operator \
+  --version 0.5.1 --namespace collectorctrl-operator \
   --set opamp.server=wss://collectorctrl.example.com:4320/v1/opamp \
   --set opamp.enrollmentSecret=collectorctrl-auth \
   --set clusterName=prod-eu
@@ -51,7 +52,7 @@ it.
 
 ### Image tags
 
-The chart uses the image tag that matches its `appVersion` (for example `0.9.0`). Release tags are immutable.
+The chart uses the image tag that matches its `appVersion` (for example `0.9.1`). Release tags are immutable.
 `main` and `latest` follow the main branch and are for testing only:
 
 ```bash
@@ -59,7 +60,30 @@ The chart uses the image tag that matches its `appVersion` (for example `0.9.0`)
 ```
 
 If your cluster cannot pull from GHCR directly, mirror the image and set `image.repository`, plus
-`imagePullSecrets` if your registry needs credentials.
+`imagePullSecrets` if your registry needs credentials. With Java auto-instrumentation, also mirror the agent image
+(`ghcr.io/open-telemetry/opentelemetry-operator/autoinstrumentation-java`) and set
+`instrumentation.defaultProfile.javaImage`, or `spec.java.image` on each profile. The application's nodes pull that
+image with the application pod's own pull secrets.
+
+## Sizing
+
+The operator keeps every Pod, ReplicaSet, Deployment, StatefulSet, DaemonSet, ConfigMap and Service of the cluster in
+memory, observed or not. Memory therefore follows the size of the cluster, and is needed at once at start. The default
+limit is 1 GiB with a request of 256 MiB (up to 0.9.0: 256 MiB and 128 MiB).
+
+Peak memory measured with operator 0.9.0 against a real API server filled with generated objects (7.5 KB per pod;
+for every five pods one Deployment, three ReplicaSets and one 10 KB ConfigMap):
+
+| Pods in the cluster | Peak memory | With the former 256 MiB limit | `resources.limits.memory` |
+| --- | --- | --- | --- |
+| 1,000 | 143 MB | fits | default (1 GiB) |
+| 2,000 | 240 to 276 MB | at the limit | default (1 GiB) |
+| 5,000 | 465 to 566 MB | killed (`OOMKilled`) one second after start | default (1 GiB); ran at 454 MB |
+| more than 5,000 | not measured | | raise the limit before installing and watch the peak |
+
+Large ConfigMaps and many old ReplicaSets raise these numbers. Setting `GOMEMLIMIT` did not help: with 230 MiB the peak
+at 5,000 pods was still 457 MB. When the limit is too low, the pod shows `OOMKilled` and restarts in a loop;
+applications are not affected, but nothing is reported and new pods start without the agent.
 
 ## Private CA
 
@@ -83,7 +107,9 @@ helm upgrade --install collectorctrl-operator ./helm-charts/collectorctrl-operat
   ...
 ```
 
-Only collectors in that namespace are observed and listed. Never change `clusterID` afterwards: it is part of every
+Only collectors in that namespace are observed and listed. Java auto-instrumentation is not available in this mode: its
+webhook is cluster-wide, and an operator that sees one namespace could neither limit canaries nor revert failing pods
+elsewhere. The chart refuses `instrumentation.enabled=true` with `rbac.clusterScoped=false`. Never change `clusterID` afterwards: it is part of every
 identity, so changing it creates new entries and consumes new enrollments.
 
 ## OpenShift
@@ -127,15 +153,45 @@ enrollment token for its own credential. Credentials are stored on the volume mo
 
 ## Upgrading
 
-```bash
-helm upgrade collectorctrl-operator ./helm-charts/collectorctrl-operator -n collectorctrl-operator --reuse-values
-```
-
-Helm does not upgrade CRDs. When a release changes or adds a CRD, apply them first:
+Helm does not upgrade CRDs, so apply them first, then upgrade the release:
 
 ```bash
-kubectl apply -f helm-charts/collectorctrl-operator/crds/
+CHART=oci://ghcr.io/collectorctrl/charts/collectorctrl-operator
+VERSION=0.5.1   # the chart version to upgrade to
+helm show crds $CHART --version $VERSION | kubectl apply -f -
+helm upgrade collectorctrl-operator $CHART --version $VERSION \
+  --namespace collectorctrl-operator --reset-then-reuse-values
 ```
+
+`--reset-then-reuse-values` (Helm 3.14 or later) takes the new chart's defaults and puts the values you set on top.
+**Do not use `--reuse-values`:** it ignores the new chart's defaults. From 0.8 the upgrade fails, and from 0.9.0 it
+keeps the old 256 MiB memory limit. With an older Helm, or with GitOps, pass your complete values file instead
+(`-f values.yaml`).
+
+An upgrade that stops with a message about the chart or its values changes nothing: the running release stays as it is.
+After any other error, or when the new pod does not start (add `--wait` to be told), **the operator may be down**: it
+runs as a single pod that is stopped before the new one starts, so a refused or failing new pod leaves none. Your
+applications and collectors keep running, but nothing is reported, new pods start without the agent and failing
+canaries are not reverted. Look at `kubectl -n collectorctrl-operator get pods,events`, then go back with
+`helm rollback collectorctrl-operator -n collectorctrl-operator`. Credentials stay on their volume.
+
+### From 0.9.0
+
+- The default memory limit is 1 GiB instead of 256 MiB and the request 256 MiB instead of 128 MiB ([sizing](#sizing)).
+  Check that a `ResourceQuota` on the operator's namespace leaves room, otherwise the old pod stops and the new one is
+  refused. Values you set yourself are kept.
+- The chart refuses `instrumentation.enabled=true` with `rbac.clusterScoped=false`. If you run that combination, it
+  instruments every namespace except the operator's own, without a canary limit or revert. Set one of the two before
+  upgrading.
+- The chart checks the `instrumentation` values: a misspelled key or a wrong type now stops the upgrade with a
+  message, where it was ignored or failed later before.
+- Exporter endpoints must start with `http://` or `https://`, also with protocol `grpc`; the Java agent does not start
+  with `grpc://`. The chart and the CRD refuse such an endpoint, and pods that use a stored profile with one are skipped
+  (`profile_invalid`). Correct your profiles first.
+- With `registry.readImageConfig: true`, a pod whose image cannot be read, or whose image is private and sets
+  `JAVA_TOOL_OPTIONS`, is now skipped instead of losing flags or exposing them ([Image ENV](auto-instrumentation.md#image-env)).
+- Canary pods are evicted instead of deleted, which needs `create` on `pods/eviction`. The chart grants it; with raw
+  manifests, apply `deploy/webhook.yaml` again.
 
 ### From 0.8
 
@@ -156,11 +212,25 @@ kubectl apply -f helm-charts/collectorctrl-operator/crds/
 
 ## Uninstall
 
+If you use Java auto-instrumentation, [turn it off](auto-instrumentation.md#turn-it-off) and restart the instrumented
+workloads first. Uninstalling does not restart anything: pods that carry the agent keep it, and nothing watches them
+any more. This must print nothing before you go on:
+
+```bash
+kubectl get pods -A -l collectorctrl.io/instrumented=java
+```
+
+Then:
+
 ```bash
 helm uninstall collectorctrl-operator -n collectorctrl-operator
-# Optional, permanent: delete the credentials and the CRD (this also deletes every CollectorMonitor)
+# Optional, permanent: delete the credentials and the CRDs (this also deletes every CollectorMonitor and
+# every Instrumentation profile, in all namespaces)
 kubectl -n collectorctrl-operator delete pvc collectorctrl-operator-credentials
-kubectl delete crd collectormonitors.collectorctrl.io
+kubectl delete crd collectormonitors.collectorctrl.io instrumentations.collectorctrl.io
 ```
+
+The opt-in labels stay on your workloads. Remove them as well, or a later install with instrumentation enabled adds the
+agent again.
 
 Uninstalling changes nothing in your collectors. Their entries in CollectorCtrl go offline and can be removed there.

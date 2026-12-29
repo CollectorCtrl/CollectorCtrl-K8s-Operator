@@ -1,0 +1,121 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "collectorctrl-operator values",
+  "description": "Checks the instrumentation section only; other values are not validated here yet.",
+  "type": "object",
+  "propertyNames": {
+    "description": "Catches a misspelled instrumentation key, which would silently leave the feature off.",
+    "anyOf": [
+      {
+        "const": "instrumentation"
+      },
+      {
+        "not": {
+          "pattern": "^[iI]nstr"
+        }
+      }
+    ]
+  },
+  "properties": {
+    "instrumentation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "defaultProfile": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "create": {
+              "type": "boolean"
+            },
+            "exporterEndpoint": {
+              "type": "string",
+              "pattern": "^$|^https?://[^\\s/?#]+(/[^\\s?#]*)?$"
+            },
+            "exporterProtocol": {
+              "enum": [
+                "grpc",
+                "http/protobuf"
+              ]
+            },
+            "propagators": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "sampler": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "type": {
+                  "type": "string"
+                },
+                "argument": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                }
+              }
+            },
+            "resourceAttributes": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "javaImage": {
+              "type": "string"
+            },
+            "readImageConfig": {
+              "type": "boolean"
+            },
+            "registryCredentialsSecret": {
+              "type": "string"
+            },
+            "canary": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "maxRestarts": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "autoRevert": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        },
+        "registryCredentialSecrets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "excludeNamespaces": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "webhook": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "timeoutSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 30
+            }
+          }
+        }
+      }
+    }
+  }
+}

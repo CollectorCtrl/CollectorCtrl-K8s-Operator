@@ -81,14 +81,16 @@ readiness:
 # Optional trusted CA bundle supplied as an existing ConfigMap (key ca.crt).
 opampCAConfigMap: ""
 
-# Resource limits
+# Resource limits. Memory grows with the pods, ReplicaSets and ConfigMaps in the
+# cluster, observed or not; too low a limit ends in OOMKilled at start. The
+# default fits about 5,000 pods; measurements are in docs/installation.md#sizing.
 resources:
   limits:
     cpu: 500m
-    memory: 256Mi
+    memory: 1Gi
   requests:
     cpu: 100m
-    memory: 128Mi
+    memory: 256Mi
 
 # Pod scheduling
 nodeSelector: {}
@@ -139,19 +141,23 @@ leaderElection:
   enabled: false
 
 # Java auto-instrumentation (0.9). Off by default. When enabled, the operator
-# serves a pod-mutating webhook (failurePolicy Ignore, so it can never block a
-# pod) that adds the OpenTelemetry Java agent to pods whose template carries
+# serves a pod-mutating webhook (failurePolicy Ignore, so an operator that is
+# down does not block pods; an agent image that cannot be pulled does, see
+# docs/auto-instrumentation.md#what-can-still-stop-a-pod). It adds the
+# OpenTelemetry Java agent to pods whose template carries
 # collectorctrl.io/instrument-java: "true" (every pod) or "canary" (one pod per
 # revision). Where telemetry goes comes from an Instrumentation profile: one in
 # the workload's namespace, the one named in collectorctrl.io/instrumentation,
 # or the "default" profile in this release's namespace. Nothing is injected
-# where another APM agent or injector webhook is already present.
+# where another APM agent or injector webhook is already present. Needs
+# rbac.clusterScoped=true. values.schema.json checks the values in this section.
 instrumentation:
   enabled: false
   # Create the "default" Instrumentation profile in the release namespace.
   defaultProfile:
     create: false
-    # OTLP endpoint the agents send to, e.g. http://otel-agent.observability:4318
+    # OTLP endpoint the agents send to, e.g. http://otel-agent.observability:4318.
+    # Always http:// or https://, also with exporterProtocol grpc.
     exporterEndpoint: ""
     exporterProtocol: http/protobuf
     propagators: [tracecontext, baggage]
@@ -161,7 +167,8 @@ instrumentation:
     javaImage: ""
     # Read image configuration from the registry so JVM flags baked into the
     # image (Dockerfile ENV JAVA_TOOL_OPTIONS) are kept. Needs registry access
-    # from the operator pod; private images need registryCredentialsSecret.
+    # from the operator pod; private images need registryCredentialsSecret. A pod
+    # whose image cannot be read in time is not instrumented.
     readImageConfig: false
     registryCredentialsSecret: ""
     canary:
@@ -177,5 +184,5 @@ instrumentation:
     - kube-public
     - kube-node-lease
   webhook:
-    # Timeout for the API server's call to the webhook.
+    # Timeout for the API server's call to the webhook (1 to 30).
     timeoutSeconds: 5

@@ -8,7 +8,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -21,9 +25,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/collectorctrl/collectorctrl/internal/instrument"
+	"github.com/collectorctrl/collectorctrl/internal/registry"
 	v1 "github.com/collectorctrl/collectorctrl/operator/api/v1alpha1"
 )
 
@@ -304,4 +310,197 @@ func TestWebhookReadsTheLanguageFromTheWorkload(t *testing.T) {
 	if out := patchedPod(t, injector(t, defaultProfile(), ns, dep).Handle(context.Background(), request(t, pod)), pod); len(out.Spec.InitContainers) != 1 {
 		t.Fatalf("the workload's language annotation was not used: %v", out.Annotations)
 	}
+}
+
+func reason(t *testing.T, resp admission.Response, pod *corev1.Pod) string {
+	t.Helper()
+	return patchedPod(t, resp, pod).Annotations[v1.AnnotationInstrumentationReason]
+}
+
+// SECU-1: anyone who reaches the webhook can send a review that names any
+// namespace. The answer must not contain what is in its ConfigMaps.
+func TestAdmissionResponseHoldsNoConfigMapValue(t *testing.T) {
+	victim := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "victim", Namespace: "shop"}, Data: map[string]string{"db_url": "postgres://svc:S3cr3tPw@db"}}
+	h := injector(t, defaultProfile(), victim)
+	for _, name := range []string{"JAVA_TOOL_OPTIONS", "OTEL_RESOURCE_ATTRIBUTES", "CORECLR_PROFILER"} {
+		pod := optedInPod("true")
+		pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "CORECLR_ENABLE_PROFILING", Value: "1"}, {Name: name, ValueFrom: &corev1.EnvVarSource{
+			ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "victim"}, Key: "db_url"}}}}
+		raw, err := json.Marshal(h.Handle(context.Background(), request(t, pod)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "S3cr3tPw") {
+			t.Errorf("%s: the response holds the ConfigMap value: %s", name, raw)
+		}
+	}
+}
+
+// SECU-1: nor may it differ with the value, or a made-up review can test
+// guesses: here thousands in the container name, compared as attribute keys.
+func TestAdmissionResponseDoesNotConfirmGuesses(t *testing.T) {
+	answer := func(value string) string {
+		h := injector(t, defaultProfile(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "shop"}, Data: map[string]string{"password": value}})
+		pod := optedInPod("true")
+		pod.Spec.Containers[0].Name = "x,guess-1=1,guess-2=1"
+		pod.Spec.Containers[0].Env = []corev1.EnvVar{
+			{Name: "X", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "db"}, Key: "password"}}},
+			{Name: "OTEL_RESOURCE_ATTRIBUTES", Value: "$(X)=1"},
+		}
+		resp := h.Handle(context.Background(), request(t, pod))
+		if got := reason(t, resp, pod); !strings.HasPrefix(got, "OpenTelemetry Java agent added") {
+			t.Fatalf("reason: %s", got)
+		}
+		// The order of the patch operations is random.
+		ops := make([]string, 0, len(resp.Patches))
+		for _, op := range resp.Patches {
+			ops = append(ops, op.Json())
+		}
+		sort.Strings(ops)
+		return strings.Join(ops, "\n")
+	}
+	if hit, miss := answer("guess-1"), answer("other"); hit != miss {
+		t.Errorf("the response tells the values apart:\n%s\n%s", hit, miss)
+	}
+}
+
+// SECU-1: flags of an image that only the profile's credentials can read stay
+// out of the answer.
+func TestPrivateImageFlagsStayOutOfTheResponse(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, p, _ := r.BasicAuth(); u != "robot" || p != "s3cret" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="acme"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if strings.Contains(r.URL.Path, "/manifests/") {
+			_, _ = w.Write([]byte(`{"config":{"digest":"sha256:cfg"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"config":{"Env":["JAVA_TOOL_OPTIONS=-Dkey=S3cr3tFlag"]}}`))
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "https://")
+	profile := defaultProfile()
+	profile.Spec.Registry = v1.RegistrySpec{ReadImageConfig: true, CredentialsSecret: "pull"}
+	h := injector(t, profile, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pull", Namespace: profile.Namespace}, Type: corev1.SecretTypeDockerConfigJson,
+		Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{"` + host + `":{"username":"robot","password":"s3cret"}}}`)}})
+	h.Registry = registry.NewReader()
+	h.Registry.HTTP = srv.Client()
+	pod := optedInPod("true")
+	pod.Spec.Containers[0].Image = host + "/acme/orders:1"
+	resp := h.Handle(context.Background(), request(t, pod))
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "S3cr3tFlag") {
+		t.Errorf("the response holds the image's flag: %s", raw)
+	}
+	// The reason also shows that the image was read: without the credentials
+	// the code is image_env_unreadable.
+	if got := reason(t, resp, pod); !strings.HasPrefix(got, instrument.CodeLauncherUnreadable) {
+		t.Errorf("reason: %s", got)
+	}
+}
+
+// LIVE-9: a ConfigMap created right before the workload is not in the cache yet.
+func TestConfigMapMissingInTheCacheIsReadFromTheAPI(t *testing.T) {
+	h := injector(t, defaultProfile(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "jvm", Namespace: "shop"}})
+	h.Client = fake.NewClientBuilder().WithScheme(scheme()).Build()
+	pod := optedInPod("true")
+	pod.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "jvm"}}}}
+	if got := reason(t, h.Handle(context.Background(), request(t, pod)), pod); !strings.HasPrefix(got, "OpenTelemetry Java agent added") {
+		t.Fatalf("reason: %s", got)
+	}
+}
+
+// V1-27: when webhook configurations cannot be listed, the last good list
+// counts; without one a pod that asks another injector is left alone.
+func TestInjectorListFailure(t *testing.T) {
+	otel := &admissionv1.MutatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: "opentelemetry-operator"}, Webhooks: []admissionv1.MutatingWebhook{{
+		Name:  "mpod.kb.io",
+		Rules: []admissionv1.RuleWithOperations{{Operations: []admissionv1.OperationType{admissionv1.Create}, Rule: admissionv1.Rule{Resources: []string{"pods"}}}}}}}
+	fail := false
+	c := fake.NewClientBuilder().WithScheme(scheme()).WithObjects(defaultProfile(), otel, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shop"}}).
+		WithInterceptorFuncs(interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*admissionv1.MutatingWebhookConfigurationList); ok && fail {
+				return errors.New("the server is currently unable to handle the request")
+			}
+			return c.List(ctx, list, opts...)
+		}}).Build()
+	newInjector := func() *PodInjector {
+		return &PodInjector{Client: c, APIReader: c, OperatorNamespace: "collectorctrl-operator", OwnWebhookName: "collectorctrl-operator-java", Decoder: admission.NewDecoder(scheme())}
+	}
+	both := func() *corev1.Pod {
+		pod := optedInPod("true")
+		pod.Annotations = map[string]string{"instrumentation.opentelemetry.io/inject-java": "true"}
+		return pod
+	}
+	ask := func(h *PodInjector, pod *corev1.Pod) string {
+		return reason(t, h.Handle(context.Background(), request(t, pod)), pod)
+	}
+
+	h := newInjector()
+	if got := ask(h, both()); !strings.HasPrefix(got, instrument.CodeInjectorPresent) {
+		t.Fatalf("list works: %s", got)
+	}
+	fail = true
+	h.hooksAt = h.hooksAt.Add(-2 * cacheTTL)
+	if got := ask(h, both()); !strings.HasPrefix(got, instrument.CodeInjectorPresent) {
+		t.Errorf("last good list not used: %s", got)
+	}
+	h = newInjector()
+	if got := ask(h, both()); !strings.HasPrefix(got, instrument.CodeInjectorsUnknown) {
+		t.Errorf("no list, pod asks another injector: %s", got)
+	}
+	if got := ask(h, optedInPod("true")); !strings.Contains(got, instrument.NoteInjectorsNotChecked) || !strings.HasPrefix(got, "OpenTelemetry Java agent added") {
+		t.Errorf("no list, no other request: %s", got)
+	}
+}
+
+// RELI-8: the answer comes before the API server gives up, says why there is
+// no agent, and the next pod gets the image's flags.
+func TestSlowRegistrySkipsInTimeAndServesTheNextPod(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		if strings.Contains(r.URL.Path, "/manifests/") {
+			_, _ = w.Write([]byte(`{"config":{"digest":"sha256:cfg"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"config":{"Env":["JAVA_TOOL_OPTIONS=-Xmx6g"]}}`))
+	}))
+	defer srv.Close()
+	profile := defaultProfile()
+	profile.Spec.Registry.ReadImageConfig = true
+	h := injector(t, profile)
+	h.Registry = registry.NewReader()
+	h.Registry.HTTP = srv.Client()
+	newPod := func() *corev1.Pod {
+		pod := optedInPod("true")
+		pod.Spec.Containers[0].Image = strings.TrimPrefix(srv.URL, "https://") + "/acme/orders:1"
+		return pod
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	pod := newPod()
+	got := reason(t, h.Handle(ctx, request(t, pod)), pod)
+	if d := time.Since(start); d > 4500*time.Millisecond {
+		t.Errorf("answered after %s", d)
+	}
+	if !strings.HasPrefix(got, instrument.CodeImageEnvUnreadable) {
+		t.Errorf("slow registry: %s", got)
+	}
+	close(release)
+	pod = newPod()
+	out := patchedPod(t, h.Handle(context.Background(), request(t, pod)), pod)
+	for _, e := range out.Spec.Containers[0].Env {
+		if e.Name == "JAVA_TOOL_OPTIONS" && e.Value == "-Xmx6g -javaagent:"+instrument.AgentJar {
+			return
+		}
+	}
+	t.Fatalf("the image's flags are lost: %+v", out.Spec.Containers[0].Env)
 }

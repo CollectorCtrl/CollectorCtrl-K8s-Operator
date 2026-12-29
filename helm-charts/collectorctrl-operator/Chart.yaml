@@ -2,8 +2,8 @@ apiVersion: v2
 name: collectorctrl-operator
 description: Observes OpenTelemetry Collector workloads (any vendor chart) and application instrumentation readiness, reports them to CollectorCtrl over OpAMP, and optionally adds the OpenTelemetry Java agent to opted-in workloads
 type: application
-version: 0.5.0
-appVersion: "0.9.0"
+version: 0.5.1
+appVersion: "0.9.1"
 home: https://collectorctrl.com
 sources:
   - https://github.com/CollectorCtrl/CollectorCtrl-K8s-Operator

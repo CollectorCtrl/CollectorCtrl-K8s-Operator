@@ -3,7 +3,10 @@
 
 package otelconfig
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // FuzzAnalyse feeds arbitrary text through the whole analysis path. Collector
 // YAML comes from ConfigMaps the operator does not control, so parsing,
@@ -28,6 +31,24 @@ func FuzzAnalyse(f *testing.F) {
 		_ = InferRole(a, kind)
 		for _, e := range a.ExportEndpoints() {
 			_ = e.Host
+		}
+	})
+}
+
+// FuzzPublicEndpoint: a credential in the user info, path or query must never
+// survive, whatever surrounds it.
+func FuzzPublicEndpoint(f *testing.F) {
+	const secret = "S3cretValue9"
+	f.Add("https://", "user:", "h:4317", "/x/")
+	f.Add("dns:///", "a:1/", "[::1]:1", "?k=")
+	f.Fuzz(func(t *testing.T, scheme, user, host, path string) {
+		if strings.ContainsAny(user+host+path+scheme, "@$") || strings.Contains(scheme+user+host+path, secret) {
+			t.Skip()
+		}
+		for _, raw := range []string{"https://" + user + ":" + secret + "@" + host, "https://" + host + "/" + path + secret, scheme + host + "/?" + path + secret} {
+			if got := PublicEndpoint(raw); strings.Contains(got, secret) {
+				t.Fatalf("%q -> %q", raw, got)
+			}
 		}
 	})
 }

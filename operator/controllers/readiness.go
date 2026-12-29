@@ -5,7 +5,9 @@ package controllers
 
 import (
 	"context"
+	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
@@ -99,9 +101,8 @@ func (o *ClusterObserver) Readiness(ctx context.Context) (opamp.InstrumentationR
 				return cm.Data, true
 			},
 		}
-		pod := newestRunning(podsByOwner[obj.GetUID()])
-		in.Pod = pod
-		containers := readiness.Analyze(in)
+		pods := podsByOwner[obj.GetUID()]
+		pod, containers := analyseWorkload(in, pods)
 		if len(containers) == 0 {
 			return // collectors and other infrastructure only
 		}
@@ -111,14 +112,15 @@ func (o *ClusterObserver) Readiness(ctx context.Context) (opamp.InstrumentationR
 		if pod != nil {
 			w.Pod = pod.Name
 		}
+		if o.InstrumentationEnabled {
+			w.Instrumentation = instrumentationState(tmpl, pods, profiles, ns, kind, obj.GetName())
+			notePartialCoverage(containers, w.Instrumentation)
+		}
 		verdicts := make([]string, 0, len(containers))
 		for _, c := range containers {
 			verdicts = append(verdicts, c.Verdict)
 		}
 		w.Verdict = readiness.Worst(verdicts...)
-		if o.InstrumentationEnabled {
-			w.Instrumentation = instrumentationState(tmpl, podsByOwner[obj.GetUID()], profiles, ns, kind, obj.GetName())
-		}
 		rep.Workloads = append(rep.Workloads, w)
 	}
 
@@ -190,15 +192,11 @@ func (o *ClusterObserver) podsByOwner(ctx context.Context) (map[types.UID][]core
 	return out, nil
 }
 
-// newestRunning picks the most recently created running, non-terminating pod:
-// it reflects the current template and whatever webhooks injected.
-func newestRunning(pods []corev1.Pod) *corev1.Pod {
+// newest picks the most recently created pod, with the name as tie-breaker.
+func newest(pods []corev1.Pod) *corev1.Pod {
 	var best *corev1.Pod
 	for i := range pods {
 		p := &pods[i]
-		if p.Status.Phase != corev1.PodRunning || p.DeletionTimestamp != nil {
-			continue
-		}
 		if best == nil || p.CreationTimestamp.After(best.CreationTimestamp.Time) ||
 			(p.CreationTimestamp.Equal(&best.CreationTimestamp) && p.Name > best.Name) {
 			best = p
@@ -207,33 +205,99 @@ func newestRunning(pods []corev1.Pod) *corev1.Pod {
 	return best
 }
 
-// instrumentationState summarises CollectorCtrl's own Java auto-instrumentation
-// for a workload: what the template asks for, how many running pods carry the
-// agent, and why the newest pod was skipped or the revision reverted.
-func instrumentationState(tmpl corev1.PodTemplateSpec, pods []corev1.Pod, profiles []v1.Instrumentation, ns, kind, name string) *opamp.InstrumentationState {
-	st := &opamp.InstrumentationState{Requested: instrument.ModeOf(tmpl.Labels)}
-	var newest *corev1.Pod
-	for i := range pods {
-		p := &pods[i]
-		if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning {
-			continue
-		}
-		if p.Labels[v1.LabelInstrumented] != "" {
-			st.Pods++
-			if st.Profile == "" {
-				st.Profile = p.Annotations[v1.AnnotationInstrumentation]
-			}
-		}
-		if newest == nil || p.CreationTimestamp.After(newest.CreationTimestamp.Time) {
-			newest = p
+// splitRunning separates the running, non-terminating pods that carry this
+// operator's agent from those that do not.
+func splitRunning(pods []corev1.Pod) (with, without []corev1.Pod) {
+	for _, p := range pods {
+		switch {
+		case p.Status.Phase != corev1.PodRunning || p.DeletionTimestamp != nil:
+		case p.Labels[v1.LabelInstrumented] != "":
+			with = append(with, p)
+		default:
+			without = append(without, p)
 		}
 	}
+	return with, without
+}
+
+// analyseWorkload analyses the pod that describes the workload best and
+// returns it: the newest running one, except that a pod with this operator's
+// agent (a canary, for example) comes before those without. A pod of another
+// revision only does so while the newest pod and the template load no agent:
+// together with theirs, its agent would look like two agents in one process. A
+// conflict in a pod without our agent is never hidden.
+func analyseWorkload(in readiness.Input, pods []corev1.Pod) (*corev1.Pod, []readiness.Container) {
+	with, without := splitRunning(pods)
+	current := newest(append(append([]corev1.Pod(nil), with...), without...))
+	in.Pod = current
+	containers := readiness.Analyze(in)
+	if len(with) == 0 {
+		return current, containers
+	}
+	if current.Labels[v1.LabelInstrumented] == "" {
+		var same []corev1.Pod
+		for _, p := range with {
+			if instrument.OwnerOf(&p) == instrument.OwnerOf(current) {
+				same = append(same, p)
+			}
+		}
+		switch {
+		case len(same) > 0:
+			in.Pod = newest(same)
+		case hasAgent(containers):
+			return current, containers
+		default:
+			in.Pod = newest(with)
+		}
+		containers = readiness.Analyze(in)
+	}
+	if plain := newest(without); plain != nil && !hasConflict(containers) {
+		other := in
+		other.Pod = plain
+		if found := readiness.Analyze(other); hasConflict(found) {
+			return plain, found
+		}
+	}
+	return in.Pod, containers
+}
+
+func hasAgent(containers []readiness.Container) bool {
+	for _, c := range containers {
+		if len(c.Agents) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasConflict(containers []readiness.Container) bool {
+	for _, c := range containers {
+		if c.Verdict == readiness.VerdictConflict {
+			return true
+		}
+	}
+	return false
+}
+
+// instrumentationState summarises CollectorCtrl's own Java auto-instrumentation
+// for a workload: what the template asks for, how many of the running pods
+// carry the agent, and why the others do not.
+//
+// Servers accept only the five states below. "rolled-out" is read as "all pods
+// carry the agent", so it is used only when that is true. Anything partial is
+// "pending" (a restart completes it) or "skipped" (Reason says what to do).
+func instrumentationState(tmpl corev1.PodTemplateSpec, pods []corev1.Pod, profiles []v1.Instrumentation, ns, kind, name string) *opamp.InstrumentationState {
+	with, without := splitRunning(pods)
+	st := &opamp.InstrumentationState{Requested: instrument.ModeOf(tmpl.Labels), Pods: len(with), RunningPods: len(with) + len(without)}
 	if st.Requested == "" && st.Pods == 0 {
 		return nil
 	}
+	if p := newest(with); p != nil {
+		st.Profile = p.Annotations[v1.AnnotationInstrumentation]
+	}
 	revision := ""
-	if newest != nil {
-		revision = instrument.OwnerOf(newest).Revision
+	if p := newest(append(append([]corev1.Pod(nil), with...), without...)); p != nil {
+		revision = instrument.OwnerOf(p).Revision
 	}
 	for _, p := range profiles {
 		if w, ok := p.Reverted(ns, kind, name, revision); ok && revision != "" {
@@ -241,18 +305,84 @@ func instrumentationState(tmpl corev1.PodTemplateSpec, pods []corev1.Pod, profil
 			return st
 		}
 	}
+
+	coverage := fmt.Sprintf("%d of %d running pods carry the agent", st.Pods, st.RunningPods)
+	code, text := skipReason(st.Requested, without)
 	switch {
-	case st.Pods > 0:
+	case st.Requested == "":
+		st.State = stateSkipped
+		st.Reason = "removing: the workload no longer asks for the agent, but " + coverage + "; restart the rollout, or delete these pods, to remove it"
+	case st.Pods == st.RunningPods && st.Pods > 0 && st.Requested == v1.InstrumentModeAll:
+		st.State = v1.WorkloadStateRolled
+	case st.Pods > 0 && st.Requested == v1.InstrumentModeCanary:
 		st.State = v1.WorkloadStateCanary
-		for i := range pods {
-			if pods[i].Annotations[v1.AnnotationInstrumentationMode] == v1.InstrumentModeAll && pods[i].Labels[v1.LabelInstrumented] != "" {
-				st.State = v1.WorkloadStateRolled
-			}
+		if len(without) > 0 {
+			st.Reason = coverage
 		}
-	case newest != nil && newest.Annotations[v1.AnnotationInstrumentationStatus] == "skipped":
-		st.State, st.Reason = "skipped", newest.Annotations[v1.AnnotationInstrumentationReason]
+	case code != "" && st.Pods > 0:
+		st.State, st.Reason = stateSkipped, code+": "+coverage+"; "+text
+	case code != "":
+		st.State, st.Reason = stateSkipped, code+": "+text
 	default:
-		st.State = "pending" // opted in; no pod has been (re)created since
+		st.State = statePending // opted in; pods get the agent when they are created
+		if st.Pods > 0 {
+			st.Reason = coverage + "; the others get it when they restart"
+		}
 	}
 	return st
+}
+
+// Rollout states without a counterpart in the Instrumentation status.
+const (
+	statePending = "pending"
+	stateSkipped = "skipped"
+)
+
+// skipReason tells why the newest pod that asked for the agent in the
+// workload's current mode did not get it. Pods from before the opt-in, or from
+// before a canary was promoted, only wait for their restart.
+func skipReason(requested string, without []corev1.Pod) (code, text string) {
+	var asked []corev1.Pod
+	for _, p := range without {
+		if instrument.ModeOf(p.Labels) == requested {
+			asked = append(asked, p)
+		}
+	}
+	p := newest(asked)
+	if p == nil || p.Annotations[v1.AnnotationInstrumentationStatus] != stateSkipped {
+		return "", ""
+	}
+	code, text, found := strings.Cut(p.Annotations[v1.AnnotationInstrumentationReason], ": ")
+	if !found {
+		return "unknown", code
+	}
+	if code == instrument.CodeCanaryPresent {
+		return "", "" // the canary is starting or was just replaced
+	}
+	return code, text
+}
+
+// notePartialCoverage says in the findings that the described pod is not the
+// whole workload. The verdict stays: servers show the telemetry route of
+// instrumented workloads only, and this one sends data already.
+func notePartialCoverage(containers []readiness.Container, st *opamp.InstrumentationState) {
+	if st == nil || st.Pods == 0 || st.Pods == st.RunningPods {
+		return
+	}
+	f := readiness.Finding{Code: readiness.CodePartialCoverage, Severity: readiness.SeverityInfo,
+		Subject: fmt.Sprintf("%d/%d", st.Pods, st.RunningPods),
+		Message: fmt.Sprintf("%d of %d running pods carry the OpenTelemetry Java agent", st.Pods, st.RunningPods)}
+	if st.Requested == v1.InstrumentModeAll {
+		f.Severity = readiness.SeverityWarning
+	}
+	for i := range containers {
+		c := &containers[i]
+		loaded := false
+		for _, a := range c.Agents {
+			loaded = loaded || (a.Injected && a.Language == readiness.LangJava && a.Vendor == "opentelemetry")
+		}
+		if loaded {
+			c.Findings, c.Reasons = append(c.Findings, f), append(c.Reasons, f.Message)
+		}
+	}
 }

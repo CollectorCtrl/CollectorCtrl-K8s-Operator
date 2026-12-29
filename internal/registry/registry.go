@@ -11,6 +11,7 @@ package registry
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,9 @@ import (
 type ImageConfig struct {
 	Digest string   // manifest digest the config was read for
 	Env    []string // "KEY=value" entries from config.Env
+	// Private is true when the registry refused an anonymous read and the
+	// config was only readable with credentials.
+	Private bool
 }
 
 // Lookup returns the value of an environment variable in the image, if set.
@@ -52,8 +56,9 @@ type Reader struct {
 	// references are immutable and cached for the process lifetime).
 	TTL time.Duration
 
-	mu    sync.Mutex
-	cache map[string]cacheEntry
+	mu       sync.Mutex
+	cache    map[string]cacheEntry
+	inflight map[string]*fetchCall
 	// scheme is https; tests point it at a plain httptest server.
 	scheme string
 }
@@ -63,6 +68,24 @@ type cacheEntry struct {
 	err     error
 	expires time.Time
 }
+
+// fetchCall is a running fetch that concurrent callers wait for.
+type fetchCall struct {
+	done chan struct{}
+	cfg  ImageConfig
+	err  error
+}
+
+const (
+	// fetchTimeout bounds a fetch as a whole. It outlives the caller, which may
+	// have only seconds, so that a slow registry still fills the cache.
+	fetchTimeout = 45 * time.Second
+	// maxInflight bounds concurrent fetches.
+	maxInflight = 32
+)
+
+// ErrBusy is returned when too many images are being read at once.
+var ErrBusy = errors.New("too many registry reads in progress")
 
 // NewReader returns a Reader with sane timeouts.
 func NewReader() *Reader {
@@ -171,54 +194,94 @@ const maxBlob = 4 << 20
 
 // Config returns the image config for a reference. Results, including
 // failures, are cached: a registry that is down must not slow down every pod
-// admission.
+// admission. The fetch runs with its own deadline and is shared by concurrent
+// callers: when ctx ends first the caller gets ctx's error, nothing is cached
+// for it, and the next call finds the finished result.
 func (r *Reader) Config(ctx context.Context, image string, creds CredentialSource) (ImageConfig, error) {
 	ref, err := Parse(image)
 	if err != nil {
 		return ImageConfig{}, err
 	}
+	cred := credentialsFor(ref, creds)
 	key := ref.String()
-	r.mu.Lock()
-	if r.cache == nil {
-		r.cache = map[string]cacheEntry{}
+	if cred != nil {
+		// What one profile's credentials can read must not be served to
+		// a profile without them.
+		key += fmt.Sprintf(" %x", sha256.Sum256([]byte(cred.Username+"\x00"+cred.Password)))
 	}
+	r.mu.Lock()
 	if e, ok := r.cache[key]; ok && time.Now().Before(e.expires) {
 		r.mu.Unlock()
 		return e.cfg, e.err
 	}
+	call := r.inflight[key]
+	if call == nil {
+		if len(r.inflight) >= maxInflight {
+			r.mu.Unlock()
+			return ImageConfig{}, ErrBusy
+		}
+		call = &fetchCall{done: make(chan struct{})}
+		if r.inflight == nil {
+			r.inflight = map[string]*fetchCall{}
+		}
+		r.inflight[key] = call
+		go r.run(key, ref, cred, call) //nolint:gosec // G118: the fetch is shared and outlives this caller; run sets its own deadline
+	}
 	r.mu.Unlock()
+	select {
+	case <-call.done:
+		return call.cfg, call.err
+	case <-ctx.Done():
+		return ImageConfig{}, fmt.Errorf("registry %s did not answer in time: %w", ref.Host, ctx.Err())
+	}
+}
 
-	cfg, err := r.fetch(ctx, ref, creds)
+// run performs one fetch and stores its result.
+func (r *Reader) run(key string, ref Reference, cred *Credentials, call *fetchCall) {
+	ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
+	defer cancel()
+	call.cfg, call.err = r.fetch(ctx, ref, nil)
+	var transport *url.Error
+	if call.err != nil && cred != nil && !errors.As(call.err, &transport) {
+		if call.cfg, call.err = r.fetch(ctx, ref, cred); call.err == nil {
+			call.cfg.Private = true
+		}
+	}
 	ttl := r.TTL
 	if ttl <= 0 {
 		ttl = 10 * time.Minute
 	}
 	switch {
-	case err != nil:
+	case call.err != nil:
 		ttl = time.Minute // retry failures soon, but not on every admission
 	case ref.Digest != "":
 		ttl = 24 * time.Hour
 	}
 	r.mu.Lock()
-	if len(r.cache) > 4096 {
+	if r.cache == nil || len(r.cache) > 4096 {
 		r.cache = map[string]cacheEntry{}
 	}
-	r.cache[key] = cacheEntry{cfg: cfg, err: err, expires: time.Now().Add(ttl)}
+	r.cache[key] = cacheEntry{cfg: call.cfg, err: call.err, expires: time.Now().Add(ttl)}
+	delete(r.inflight, key)
 	r.mu.Unlock()
-	return cfg, err
+	close(call.done)
 }
 
-func (r *Reader) fetch(ctx context.Context, ref Reference, creds CredentialSource) (ImageConfig, error) {
-	var cred *Credentials
-	if creds != nil {
-		cred = creds(ref.Host)
-		if cred == nil && ref.Host == "registry-1.docker.io" {
-			cred = creds("https://index.docker.io/v1/")
-			if cred == nil {
-				cred = creds("docker.io")
-			}
+func credentialsFor(ref Reference, creds CredentialSource) *Credentials {
+	if creds == nil {
+		return nil
+	}
+	cred := creds(ref.Host)
+	if cred == nil && ref.Host == "registry-1.docker.io" {
+		cred = creds("https://index.docker.io/v1/")
+		if cred == nil {
+			cred = creds("docker.io")
 		}
 	}
+	return cred
+}
+
+func (r *Reader) fetch(ctx context.Context, ref Reference, cred *Credentials) (ImageConfig, error) {
 	scheme := r.scheme
 	if scheme == "" {
 		scheme = "https"

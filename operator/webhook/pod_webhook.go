@@ -37,7 +37,9 @@ const DefaultProfileName = "default"
 
 // PodInjector handles pod CREATE admission. Every answer is "allowed": the
 // webhook changes pods or records why it did not, and never blocks a start
-// (the configuration also uses failurePolicy Ignore).
+// (the configuration also uses failurePolicy Ignore). The caller is not
+// authenticated, so an answer must not contain what was looked up; see package
+// instrument.
 type PodInjector struct {
 	// Client is the manager's cached client (Instrumentations, Pods, ConfigMaps).
 	Client client.Client
@@ -57,18 +59,27 @@ type PodInjector struct {
 	mu        sync.Mutex
 	injectors []readiness.Injector
 	hooksAt   time.Time
-	nsLabels  map[string]nsEntry
+	nsCache   map[string]nsEntry
 }
 
 type nsEntry struct {
-	labels map[string]string
-	at     time.Time
+	labels, annotations map[string]string
+	at                  time.Time
 }
 
 const cacheTTL = time.Minute
 
+// The API server waits 5 seconds by default (webhook timeoutSeconds) and then
+// starts the pod without a word on it. Answering earlier records the reason.
+const (
+	answerTimeout   = 4 * time.Second
+	registryTimeout = 3 * time.Second
+)
+
 // Handle implements admission.Handler.
 func (h *PodInjector) Handle(ctx context.Context, req admission.Request) admission.Response {
+	ctx, cancel := context.WithTimeout(ctx, answerTimeout)
+	defer cancel()
 	log := logf.FromContext(ctx).WithName("java-webhook").WithValues("namespace", req.Namespace, "pod", req.Name)
 	pod := &corev1.Pod{}
 	if err := h.Decoder.Decode(req, pod); err != nil {
@@ -80,22 +91,17 @@ func (h *PodInjector) Handle(ctx context.Context, req admission.Request) admissi
 	in := instrument.Input{Pod: pod, Namespace: req.Namespace, Workload: instrument.OwnerOf(pod), InjectorsChecked: true}
 	in.WorkloadAnnotations = h.workloadAnnotations(ctx, req.Namespace, in.Workload)
 	in.Profile = h.profile(ctx, req.Namespace, pod.Annotations)
-	in.NamespaceLabels = h.namespaceLabels(ctx, req.Namespace)
+	var nsRead bool
+	in.NamespaceLabels, in.NamespaceAnnotations, nsRead = h.namespace(ctx, req.Namespace)
 	in.Injectors, in.InjectorsChecked = h.otherInjectors(ctx)
-	in.Lookup = func(name, key string) (string, bool) {
-		cm := &corev1.ConfigMap{}
-		if err := h.Client.Get(ctx, client.ObjectKey{Namespace: req.Namespace, Name: name}, cm); err != nil {
-			return "", false
-		}
-		v, ok := cm.Data[key]
-		return v, ok
-	}
+	in.InjectorsChecked = in.InjectorsChecked && nsRead
 	in.LookupAll = func(name string) (map[string]string, bool) {
-		cm := &corev1.ConfigMap{}
-		if err := h.Client.Get(ctx, client.ObjectKey{Namespace: req.Namespace, Name: name}, cm); err != nil {
-			return nil, false
-		}
-		return cm.Data, true
+		return h.configMap(ctx, req.Namespace, name)
+	}
+	in.Lookup = func(name, key string) (string, bool) {
+		data, _ := in.LookupAll(name)
+		v, ok := data[key]
+		return v, ok
 	}
 	if in.Profile != nil && in.Profile.Spec.Registry.ReadImageConfig && h.Registry != nil {
 		in.ImageEnv = h.imageEnv(ctx, in.Profile)
@@ -146,7 +152,10 @@ func (h *PodInjector) profile(ctx context.Context, namespace string, annotations
 		return p
 	}
 	var list v1.InstrumentationList
-	if err := reader.List(ctx, &list, client.InNamespace(namespace)); err == nil && len(list.Items) == 1 {
+	if err := reader.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		return nil // the default profile may be the wrong one
+	}
+	if len(list.Items) == 1 {
 		return &list.Items[0]
 	}
 	if h.OperatorNamespace == "" {
@@ -179,48 +188,54 @@ func (h *PodInjector) workloadAnnotations(ctx context.Context, namespace string,
 	return obj.GetAnnotations()
 }
 
-func (h *PodInjector) namespaceLabels(ctx context.Context, namespace string) map[string]string {
+// configMap reads a ConfigMap from the cache and, when it is not there yet,
+// from the API server: a chart often creates it right before the workload.
+func (h *PodInjector) configMap(ctx context.Context, namespace, name string) (map[string]string, bool) {
+	key := client.ObjectKey{Namespace: namespace, Name: name}
+	cm := &corev1.ConfigMap{}
+	err := h.Client.Get(ctx, key, cm)
+	if apierrors.IsNotFound(err) && h.APIReader != nil {
+		err = h.APIReader.Get(ctx, key, cm)
+	}
+	return cm.Data, err == nil
+}
+
+// namespace returns the labels and annotations of a namespace, refreshed once
+// a minute. When it cannot be read the last known ones are used; ok is false
+// when there are none.
+func (h *PodInjector) namespace(ctx context.Context, name string) (labels, annotations map[string]string, ok bool) {
 	h.mu.Lock()
-	if h.nsLabels == nil {
-		h.nsLabels = map[string]nsEntry{}
-	}
-	if e, ok := h.nsLabels[namespace]; ok && time.Since(e.at) < cacheTTL {
-		h.mu.Unlock()
-		return e.labels
-	}
+	e, known := h.nsCache[name]
 	h.mu.Unlock()
+	if (known && time.Since(e.at) < cacheTTL) || h.APIReader == nil {
+		return e.labels, e.annotations, known
+	}
 	ns := &corev1.Namespace{}
-	labels := map[string]string{}
-	if h.APIReader != nil {
-		if err := h.APIReader.Get(ctx, client.ObjectKey{Name: namespace}, ns); err == nil {
-			labels = ns.Labels
-		}
+	if err := h.APIReader.Get(ctx, client.ObjectKey{Name: name}, ns); err != nil {
+		return e.labels, e.annotations, known
 	}
 	h.mu.Lock()
-	if len(h.nsLabels) > 1024 {
-		h.nsLabels = map[string]nsEntry{}
+	if h.nsCache == nil || len(h.nsCache) > 1024 {
+		h.nsCache = map[string]nsEntry{}
 	}
-	h.nsLabels[namespace] = nsEntry{labels: labels, at: time.Now()}
+	h.nsCache[name] = nsEntry{labels: ns.Labels, annotations: ns.Annotations, at: time.Now()}
 	h.mu.Unlock()
-	return labels
+	return ns.Labels, ns.Annotations, true
 }
 
 // otherInjectors lists APM injector webhooks other than this operator's own,
-// refreshed once a minute. checked is false when they could not be listed.
+// refreshed once a minute. When they cannot be listed the last good list is
+// used; checked is false when there is none.
 func (h *PodInjector) otherInjectors(ctx context.Context) ([]readiness.Injector, bool) {
 	h.mu.Lock()
-	if time.Since(h.hooksAt) < cacheTTL {
-		out := h.injectors
-		h.mu.Unlock()
-		return out, true
-	}
+	last, at := h.injectors, h.hooksAt
 	h.mu.Unlock()
-	if h.APIReader == nil {
-		return nil, false
+	if time.Since(at) < cacheTTL || h.APIReader == nil {
+		return last, !at.IsZero()
 	}
 	var hooks admissionv1.MutatingWebhookConfigurationList
 	if err := h.APIReader.List(ctx, &hooks); err != nil {
-		return nil, false
+		return last, !at.IsZero()
 	}
 	var out []readiness.Injector
 	for _, inj := range readiness.ClassifyWebhooks(hooks.Items) {
@@ -258,7 +273,8 @@ func (h *PodInjector) canaryTaken(ctx context.Context, namespace string, w instr
 }
 
 // imageEnv returns a lookup into image configuration, with the profile's
-// registry credentials when it names a Secret.
+// registry credentials when it names a Secret. All lookups for one pod share
+// one deadline; a registry that needs longer serves the next pod.
 func (h *PodInjector) imageEnv(ctx context.Context, p *v1.Instrumentation) instrument.ImageEnvLookup {
 	var creds registry.CredentialSource
 	if name := p.Spec.Registry.CredentialsSecret; name != "" && h.APIReader != nil {
@@ -277,12 +293,19 @@ func (h *PodInjector) imageEnv(ctx context.Context, p *v1.Instrumentation) instr
 			logf.FromContext(ctx).Info("registry credentials secret not readable", "secret", p.Namespace+"/"+name, "error", err.Error())
 		}
 	}
+	deadline := time.Now().Add(registryTimeout)
 	return func(image, name string) (string, bool, error) {
+		ctx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
 		cfg, err := h.Registry.Config(ctx, image, creds)
 		if err != nil {
+			logf.FromContext(ctx).Info("image configuration not read", "image", image, "error", err.Error())
 			return "", false, err
 		}
 		v, ok := cfg.Lookup(name)
+		if ok && cfg.Private {
+			return "", true, instrument.ErrImageEnvPrivate
+		}
 		return v, ok, nil
 	}
 }

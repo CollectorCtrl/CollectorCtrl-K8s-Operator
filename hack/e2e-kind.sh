@@ -3,10 +3,13 @@
 # Copyright 2026 CollectorCtrl
 #
 # End-to-end smoke test on a kind cluster (used by CI, runnable locally):
-# installs the chart with a locally built image, adds sample workloads, and
-# checks that the operator starts, holds only the permissions it documents,
-# reconciles without RBAC errors, injects the Java agent into opted-in pods
-# (one pod for a canary), and keeps its credential volume on uninstall.
+# upgrades a published 0.8 release to the chart with a locally built image, adds
+# sample workloads, and checks that the operator starts, holds only the
+# permissions it documents, reconciles without RBAC errors, injects the Java
+# agent into opted-in pods (one pod for a canary), and keeps its credential
+# volume on uninstall. One application is a real JVM with the real agent image:
+# its spans must arrive at a collector. Canaries whose agent image fails or
+# cannot be pulled must be reverted. Needs access to Docker Hub and ghcr.io.
 # No CollectorCtrl server is needed: the OpAMP endpoint is unreachable on
 # purpose, so connection errors are expected and ignored.
 #
@@ -18,11 +21,22 @@ NS=collectorctrl-operator
 RELEASE=collectorctrl-operator
 SA="system:serviceaccount:${NS}:${RELEASE}"
 CHART="$(cd "$(dirname "$0")/.." && pwd)/helm-charts/collectorctrl-operator"
+# Chart 0.4.0 is release 0.8.0, the last one without instrumentation values.
+PREVIOUS_CHART="${PREVIOUS_CHART:-0.4.0}"
 
-fail() { echo "FAIL: $*" >&2; kubectl -n "$NS" logs "deploy/${RELEASE}" --tail=200 >&2 || true; exit 1; }
+fail() {
+  echo "FAIL: $*" >&2
+  kubectl get pods -A -o wide >&2 || true
+  kubectl get events -A --field-selector type=Warning --sort-by=.lastTimestamp 2>/dev/null | tail -30 >&2 || true
+  kubectl -n "$NS" logs "deploy/${RELEASE}" --tail=200 >&2 || true
+  exit 1
+}
 step() { echo; echo "==> $*"; }
+# Pods named in the operator's "canary reverted" lines (stdin), each once: the
+# operator logs a pod again until it sees that the pod is being deleted.
+reverted_pods() { sed -n 's/.*canary reverted.*"pod": *"\([^"]*\)".*/\1/p' | sort -u; }
 
-step "Sample workloads: an opted-in collector and two applications"
+step "Sample workloads: an opted-in collector, an OTLP receiver and two applications"
 kubectl create namespace observability --dry-run=client -o yaml | kubectl apply -f -
 kubectl create namespace shop --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f - <<'EOF'
@@ -53,6 +67,43 @@ spec:
           volumeMounts: [{name: config, mountPath: /etc/otel}]
       volumes: [{name: config, configMap: {name: agent-config}}]
 ---
+# The receiver prints every span it gets (debug exporter), so the test can read
+# what arrived from its logs.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: gateway-config, namespace: observability}
+data:
+  config.yaml: |
+    receivers: {otlp: {protocols: {http: {endpoint: 0.0.0.0:4318}}}}
+    exporters: {debug: {verbosity: detailed}, nop: {}}
+    service:
+      pipelines:
+        traces: {receivers: [otlp], exporters: [debug]}
+        metrics: {receivers: [otlp], exporters: [nop]}
+        logs: {receivers: [otlp], exporters: [nop]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: otel-gateway, namespace: observability}
+spec:
+  selector: {app: otel-gateway}
+  ports: [{name: otlp-http, port: 4318}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: otel-gateway, namespace: observability}
+spec:
+  selector: {matchLabels: {app: otel-gateway}}
+  template:
+    metadata: {labels: {app: otel-gateway}}
+    spec:
+      containers:
+        - name: otel-collector
+          image: otel/opentelemetry-collector:0.167.0
+          args: ["--config=/etc/otel/config.yaml"]
+          volumeMounts: [{name: config, mountPath: /etc/otel}]
+      volumes: [{name: config, configMap: {name: gateway-config}}]
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: orders, namespace: shop}
@@ -82,23 +133,29 @@ spec:
           env: [{name: NODE_OPTIONS, value: "--require newrelic"}]
 EOF
 
-step "Install the chart"
+step "Upgrade from a published release with the documented commands (chart ${PREVIOUS_CHART})"
 kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n "$NS" create secret generic collectorctrl-auth --from-literal=enrollment-token=cce_e2e_not_a_real_token \
   --dry-run=client -o yaml | kubectl apply -f -
-helm upgrade --install "$RELEASE" "$CHART" --namespace "$NS" --wait --timeout 3m \
-  --set image.repository="${IMAGE%:*}" --set image.tag="${IMAGE##*:}" --set image.pullPolicy=Never \
+helm install "$RELEASE" oci://ghcr.io/collectorctrl/charts/collectorctrl-operator --version "$PREVIOUS_CHART" \
+  --namespace "$NS" --wait --timeout 3m \
   --set opamp.server=wss://collectorctrl.invalid:4320/v1/opamp \
-  --set opamp.enrollmentSecret=collectorctrl-auth --set clusterName=e2e \
+  --set opamp.enrollmentSecret=collectorctrl-auth --set clusterName=e2e
+kubectl apply -f "$CHART/crds/"
+helm upgrade "$RELEASE" "$CHART" --namespace "$NS" --reset-then-reuse-values --wait --timeout 3m \
+  --set image.repository="${IMAGE%:*}" --set image.tag="${IMAGE##*:}" --set image.pullPolicy=Never
+helm upgrade "$RELEASE" "$CHART" --namespace "$NS" --reset-then-reuse-values --wait --timeout 3m \
   --set instrumentation.enabled=true --set instrumentation.defaultProfile.create=true \
   --set instrumentation.defaultProfile.exporterEndpoint=http://otel-gateway.observability:4318
 kubectl -n "$NS" rollout status "deploy/${RELEASE}" --timeout=120s || fail "operator did not become ready"
+[ "$(kubectl -n "$NS" get deploy "$RELEASE" -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="CLUSTER_NAME")].value}')" = "e2e" ] || fail "the upgrade lost clusterName"
 
 step "RBAC is exactly what the docs promise"
 can() { kubectl auth can-i --as="$SA" "$@" >/dev/null 2>&1; }
 for want in "list deployments.apps -A" "watch pods -A" "list configmaps -A" "list services -A" \
   "list namespaces" "list mutatingwebhookconfigurations.admissionregistration.k8s.io" "get namespaces/kube-system" \
   "list instrumentations.collectorctrl.io -A" "patch instrumentations.collectorctrl.io --subresource=status -A" "delete pods -A" \
+  "create pods --subresource=eviction -A" \
   "update mutatingwebhookconfigurations.admissionregistration.k8s.io/${RELEASE}-java"; do
   # shellcheck disable=SC2086
   can $want || fail "missing permission: $want"
@@ -228,11 +285,179 @@ kubectl -n shop get pod "$FLAKY" -o jsonpath='{.metadata.annotations.collectorct
 [ -z "$(kubectl -n shop get pod "$FLAKY" -o jsonpath='{.spec.initContainers}')" ] || fail "replacement pod still has the agent"
 kubectl -n shop delete pod "$FLAKY" --wait=false; sleep 20
 kubectl -n shop rollout status deploy/flaky --timeout=120s || fail "flaky did not recover after pod deletion"
-REVERTS="$(kubectl -n "$NS" logs "deploy/${RELEASE}" | grep -c 'canary reverted' || true)"
-[ "$REVERTS" = "1" ] || fail "expected exactly one revert, saw $REVERTS"
+REVERTED="$(kubectl -n "$NS" logs "deploy/${RELEASE}" | reverted_pods)"
+[ "$(grep -c . <<<"$REVERTED")" = "1" ] || fail "expected exactly one reverted pod, saw: ${REVERTED:-none}"
 ST="$(kubectl -n shop get instrumentation broken-agent -o jsonpath='{.status.workloads[0].state}')"
 [ "$ST" = "reverted" ] || fail "revert record lost after pod recreation (state: ${ST:-none})"
-echo "Revert ok: one revert, replacement pods start without the agent, record kept"
+echo "Revert ok: one pod reverted, replacement pods start without the agent, record kept"
+
+step "Canary revert: an agent image that cannot be pulled does not keep the application down"
+kubectl create namespace no-registry --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f - <<'EOF2'
+apiVersion: collectorctrl.io/v1alpha1
+kind: Instrumentation
+metadata: {name: unpullable, namespace: no-registry}
+spec:
+  exporter: {endpoint: http://otel-gateway.observability:4318}
+  java: {image: "registry.invalid/autoinstrumentation-java:none"}
+  canary: {autoRevert: true}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: catalog, namespace: no-registry}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: catalog}}
+  template:
+    metadata: {labels: {app: catalog, collectorctrl.io/instrument-java: canary}}
+    spec:
+      containers:
+        - name: app
+          image: busybox:1.36
+          command: ["sh", "-c", "sleep 3600"]
+          env: [{name: JAVA_HOME, value: /opt/java}]
+EOF2
+# Longer than for a crash: a pull error counts only after a grace period.
+ST=""
+for _ in $(seq 1 120); do
+  ST="$(kubectl -n no-registry get instrumentation unpullable -o jsonpath='{.status.workloads[0].state}')"
+  [ "$ST" = "reverted" ] && break
+  sleep 3
+done
+[ "$ST" = "reverted" ] || fail "canary with an unpullable agent image was not reverted (state: ${ST:-none})"
+kubectl -n no-registry rollout status deploy/catalog --timeout=120s || fail "catalog did not start without the agent"
+[ -z "$(kubectl -n no-registry get pods -l app=catalog,collectorctrl.io/instrumented=java --field-selector=status.phase=Running -o name)" ] || fail "catalog still runs with the agent"
+echo "Unpullable image ok: reverted, application running without the agent"
+
+step "LimitRange: the agent's init container keeps to the namespace's limits"
+kubectl create namespace limited --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f - <<'EOF2'
+apiVersion: v1
+kind: LimitRange
+metadata: {name: bounds, namespace: limited}
+spec:
+  limits:
+    - type: Container
+      min: {cpu: 50m, memory: 64Mi}
+      maxLimitRequestRatio: {cpu: "4", memory: "2"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ledger, namespace: limited}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: ledger}}
+  template:
+    metadata: {labels: {app: ledger, collectorctrl.io/instrument-java: "true"}}
+    spec:
+      containers:
+        - name: app
+          image: busybox:1.36
+          command: ["sh", "-c", "sleep 3600"]
+          env: [{name: JAVA_HOME, value: /opt/java}]
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 200m, memory: 256Mi}
+EOF2
+kubectl -n limited rollout status deploy/ledger --timeout=180s || fail "ledger got no pod in a namespace with a LimitRange"
+[ "$(kubectl -n limited get pods -l app=ledger -o jsonpath='{.items[0].metadata.annotations.collectorctrl\.io/instrumentation-status}')" = "injected" ] || fail "ledger was not instrumented"
+echo "LimitRange ok"
+
+step "Real Java application: the agent starts and its spans reach the collector"
+# Pod Security 'restricted' is enforced, so the injected init container must
+# meet it as well.
+kubectl create namespace payments --dry-run=client -o yaml | kubectl apply -f -
+kubectl label namespace payments pod-security.kubernetes.io/enforce=restricted --overwrite
+kubectl apply -f - <<'EOF2'
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: checkout-source, namespace: payments}
+data:
+  App.java: |
+    import com.sun.net.httpserver.HttpServer;
+    import java.net.InetSocketAddress;
+    import java.net.URI;
+    import java.net.http.HttpClient;
+    import java.net.http.HttpRequest;
+    import java.net.http.HttpResponse;
+
+    public class App {
+      public static void main(String[] args) throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(8080), 0);
+        server.createContext("/pay", exchange -> {
+          exchange.sendResponseHeaders(204, -1);
+          exchange.close();
+        });
+        server.start();
+        HttpClient client = HttpClient.newHttpClient();
+        HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:8080/pay")).build();
+        while (true) {
+          client.send(request, HttpResponse.BodyHandlers.discarding());
+          Thread.sleep(1000);
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: checkout, namespace: payments}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: checkout}}
+  template:
+    metadata: {labels: {app: checkout, collectorctrl.io/instrument-java: "true"}}
+    spec:
+      # Compiled first: the agent stays off when "java App.java" runs the source
+      # directly, because it treats that as a JDK tool.
+      initContainers:
+        - name: compile
+          image: &jdk eclipse-temurin:21.0.13.1_2-jdk-alpine
+          command: ["javac", "-d", "/classes", "/source/App.java"]
+          securityContext: &restricted
+            runAsNonRoot: true
+            runAsUser: 65534
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            seccompProfile: {type: RuntimeDefault}
+          volumeMounts: [{name: source, mountPath: /source}, {name: classes, mountPath: /classes}]
+      containers:
+        - name: app
+          image: *jdk
+          command: ["java", "-cp", "/classes", "App"]
+          env: [{name: JAVA_TOOL_OPTIONS, value: "-Xmx128m"}]
+          securityContext: *restricted
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 512Mi}
+          volumeMounts: [{name: classes, mountPath: /classes}]
+      volumes:
+        - {name: source, configMap: {name: checkout-source}}
+        - {name: classes, emptyDir: {}}
+EOF2
+kubectl -n observability rollout status deploy/otel-gateway --timeout=180s || fail "the OTLP receiver did not start"
+kubectl -n payments rollout status deploy/checkout --timeout=300s || fail "checkout did not roll out"
+CHECKOUT="$(kubectl -n payments get pods -l app=checkout,collectorctrl.io/instrumented=java -o jsonpath='{.items[0].metadata.name}')"
+[ -n "$CHECKOUT" ] || fail "checkout was not instrumented"
+# All of these must be in one ResourceSpans block of the collector's debug output.
+WANT="service.name: Str(checkout)|k8s.namespace.name: Str(payments)|k8s.deployment.name: Str(checkout)|k8s.container.name: Str(app)|k8s.pod.name: Str(${CHECKOUT})|: GET /pay|: Server"
+span_received() {
+  kubectl -n observability logs deploy/otel-gateway | awk -v want="$WANT" '
+    BEGIN { n = split(want, w, "|") }
+    /ResourceSpans #/ { hits = 0; split("", seen) }
+    { for (i = 1; i <= n; i++) if (!(i in seen) && index($0, w[i])) { seen[i] = 1; if (++hits == n) found = 1 } }
+    END { exit !found }'
+}
+RECEIVED=no
+for _ in $(seq 1 40); do
+  if span_received; then RECEIVED=yes; break; fi
+  sleep 3
+done
+if [ "$RECEIVED" != yes ]; then
+  kubectl -n payments logs "$CHECKOUT" -c app --tail=50 >&2 || true
+  kubectl -n observability logs deploy/otel-gateway --tail=100 >&2 || true
+  fail "no server span from checkout with the expected service.name and k8s attributes"
+fi
+echo "Telemetry ok: server span received from pod ${CHECKOUT}"
 
 step "Reconcile for a while, then read the logs"
 sleep 45
@@ -242,6 +467,22 @@ if grep -iE 'is forbidden|panic|unable to create controller' <<<"$LOGS"; then fa
 RESTARTS="$(kubectl -n "$NS" get pods -l app.kubernetes.io/name=collectorctrl-operator -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')"
 [ "${RESTARTS:-0}" = "0" ] || fail "operator restarted ${RESTARTS} times"
 echo "Operator healthy, no RBAC errors, no restarts"
+
+step "Turn instrumentation off: running pods keep the agent until they are restarted"
+helm upgrade "$RELEASE" "$CHART" --namespace "$NS" --reset-then-reuse-values --wait --timeout 3m \
+  --set instrumentation.enabled=false
+if kubectl get mutatingwebhookconfiguration "${RELEASE}-java" >/dev/null 2>&1; then fail "webhook configuration still exists"; fi
+kubectl -n payments get pod "$CHECKOUT" >/dev/null || fail "turning instrumentation off removed a running pod"
+kubectl -n payments rollout restart deploy/checkout
+kubectl -n payments rollout status deploy/checkout --timeout=180s || fail "checkout did not restart"
+# The old pod may still be terminating.
+for _ in $(seq 1 30); do
+  LEFT="$(kubectl -n payments get pods -l collectorctrl.io/instrumented=java -o name)"
+  [ -z "$LEFT" ] && break
+  sleep 2
+done
+[ -z "$LEFT" ] || fail "checkout still carries the agent after the restart"
+echo "Switched off: webhook gone, restarted pods run without the agent"
 
 step "Uninstall keeps the credential volume"
 helm uninstall "$RELEASE" --namespace "$NS" --wait

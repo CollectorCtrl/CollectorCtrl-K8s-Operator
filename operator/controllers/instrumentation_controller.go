@@ -5,12 +5,16 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -26,21 +30,31 @@ import (
 	"github.com/collectorctrl/collectorctrl/internal/instrument"
 	"github.com/collectorctrl/collectorctrl/internal/readiness"
 	v1 "github.com/collectorctrl/collectorctrl/operator/api/v1alpha1"
+	"github.com/collectorctrl/collectorctrl/operator/webhook"
 )
 
 // InstrumentationReconciler keeps Instrumentation status current: which
 // workload revisions use the profile, how many pods carry the agent, and
-// whether a canary failed. A canary pod that restarts too often reverts its
-// workload revision: the revert is recorded in status (the webhook then skips
-// that revision) and, unless the profile says otherwise, the pod is deleted so
-// its replacement starts without the agent.
+// whether a canary failed. A canary pod that the agent keeps from starting, or
+// that restarts too often early in its life, reverts its workload revision: the
+// revert is recorded in status (the webhook then skips that revision) and,
+// unless the profile says otherwise, the pod is evicted so its replacement
+// starts without the agent. Fully rolled out workloads are never reverted; a
+// failing one makes the profile not Ready.
 type InstrumentationReconciler struct {
 	client.Client
+	// OperatorNamespace holds the default profile (default: POD_NAMESPACE).
+	OperatorNamespace string
 	// Now is overridable in tests.
 	Now func() time.Time
 }
 
-const instrumentationRequeue = 2 * time.Minute
+const (
+	instrumentationRequeue = 2 * time.Minute
+	// unsettledRequeue applies while a pod is not Ready or its eviction is
+	// refused: deadlines pass and budgets recover without any pod event.
+	unsettledRequeue = 30 * time.Second
+)
 
 // Reconcile implements reconcile.Reconciler.
 func (r *InstrumentationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -61,15 +75,32 @@ func (r *InstrumentationReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	status, reverts := r.rollUp(profile, mine)
-	status.Conditions = []metav1.Condition{{
+	status, reverts, failing := r.rollUp(ctx, profile, mine)
+	ready := metav1.Condition{
 		Type: "Ready", Status: metav1.ConditionTrue, Reason: "Active", ObservedGeneration: profile.Generation,
 		Message:            fmt.Sprintf("%d pods instrumented across %d workload revisions", status.PodsInstrumented, len(status.Workloads)),
 		LastTransitionTime: metav1.NewTime(r.now()),
-	}}
-	if len(profile.Status.Conditions) == 1 && profile.Status.Conditions[0].Status == metav1.ConditionTrue {
-		status.Conditions[0].LastTransitionTime = profile.Status.Conditions[0].LastTransitionTime
 	}
+	rejected, err := r.rejectedPods(ctx, profile, status)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	invalid := instrument.ValidateProfile(profile)
+	switch {
+	case invalid != nil:
+		// The webhook skips every pod that uses this profile (profile_invalid).
+		ready.Status, ready.Reason, ready.Message = metav1.ConditionFalse, "InvalidProfile", invalid.Error()
+	case len(rejected) > 0:
+		ready.Status, ready.Reason = metav1.ConditionFalse, "PodsNotCreated"
+		ready.Message += "; " + firstOf(rejected)
+	case len(failing) > 0:
+		ready.Status, ready.Reason = metav1.ConditionFalse, "PodsFailing"
+		ready.Message += "; " + firstOf(failing)
+	}
+	if len(profile.Status.Conditions) == 1 && profile.Status.Conditions[0].Status == ready.Status {
+		ready.LastTransitionTime = profile.Status.Conditions[0].LastTransitionTime
+	}
+	status.Conditions = []metav1.Condition{ready}
 	status.ObservedGeneration = profile.Generation
 
 	// Status first: the webhook reads the revert from status, so it must be
@@ -83,15 +114,48 @@ func (r *InstrumentationReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, err
 		}
 	}
-	for _, rv := range reverts {
+	var failed []error
+	unsettled := false
+	for i := range reverts {
+		rv := &reverts[i]
 		log.Info("canary reverted", "workload", rv.workload.Kind+"/"+rv.workload.Name, "namespace", rv.pod.Namespace, "pod", rv.pod.Name, "reason", rv.reason, "deletePod", profile.AutoRevertEnabled())
 		if profile.AutoRevertEnabled() {
-			if err := r.Delete(ctx, &rv.pod, client.Preconditions{UID: &rv.pod.UID}); err != nil && !apierrors.IsNotFound(err) {
-				log.Error(err, "failed to delete reverted canary pod", "pod", rv.pod.Namespace+"/"+rv.pod.Name)
+			switch err := r.removePod(ctx, &rv.pod); {
+			case apierrors.IsTooManyRequests(err):
+				unsettled = true
+				log.Info("reverted canary pod is Ready and protected by a PodDisruptionBudget; trying again later", "namespace", rv.pod.Namespace, "pod", rv.pod.Name, "detail", err.Error())
+			case err != nil:
+				failed = append(failed, fmt.Errorf("remove reverted canary pod %s/%s: %w", rv.pod.Namespace, rv.pod.Name, err))
 			}
 		}
 	}
+	if len(failed) > 0 {
+		return ctrl.Result{}, errors.Join(failed...)
+	}
+	for i := range mine {
+		unsettled = unsettled || !podReady(&mine[i])
+	}
+	if unsettled {
+		return ctrl.Result{RequeueAfter: unsettledRequeue}, nil
+	}
 	return ctrl.Result{RequeueAfter: instrumentationRequeue}, nil
+}
+
+// removePod evicts a pod, so a PodDisruptionBudget is respected while the pod
+// serves traffic. A budget only counts Ready pods, but by default it also
+// refuses to evict a pod that is not Ready when the budget is already short,
+// which would keep a crash-looping single replica for ever. Deleting such a
+// pod costs the budget nothing, so that is what happens when eviction fails.
+func (r *InstrumentationReconciler) removePod(ctx context.Context, pod *corev1.Pod) error {
+	err := r.SubResource("eviction").Create(ctx, pod, &policyv1.Eviction{
+		ObjectMeta:    metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace},
+		DeleteOptions: &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID}},
+	})
+	if err != nil && !apierrors.IsNotFound(err) && !podReady(pod) {
+		// The resource version makes sure the pod has not become Ready since.
+		err = r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
+	}
+	return client.IgnoreNotFound(err)
 }
 
 type revert struct {
@@ -102,19 +166,32 @@ type revert struct {
 
 // rollUp computes the new status from the profile's pods, carrying reverted
 // revisions forward while any pod of the workload still asks for the agent.
-func (r *InstrumentationReconciler) rollUp(profile *v1.Instrumentation, pods []corev1.Pod) (v1.InstrumentationStatus, []revert) {
+// It also returns the canary pods to remove and one line per workload revision
+// with an instrumented pod in trouble.
+func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Instrumentation, pods []corev1.Pod) (v1.InstrumentationStatus, []revert, []string) {
 	type key struct{ ns, kind, name, rev string }
 	groups := map[key]*v1.InstrumentedWorkload{}
 	previous := map[key]v1.InstrumentedWorkload{}
 	for _, w := range profile.Status.Workloads {
 		previous[key{w.Namespace, w.Kind, w.Name, w.Revision}] = w
 	}
+	// The cache lists in random order; reasons name the first failing pod.
+	sort.Slice(pods, func(i, j int) bool {
+		return pods[i].Namespace+"/"+pods[i].Name < pods[j].Namespace+"/"+pods[j].Name
+	})
 	var reverts []revert
+	troubles := map[key]string{}
 	now := metav1.NewTime(r.now())
 	total := int32(0)
 	for i := range pods {
 		p := &pods[i]
-		if p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		canary := p.Annotations[v1.AnnotationInstrumentationMode] == v1.InstrumentModeCanary
+		failedAt, agentFailed := failedInAgentInit(p)
+		// An old failed Job pod says nothing about the profile today, but its
+		// canary revert must last as long as the Job may create pods.
+		agentFailed = agentFailed && (canary || now.Sub(failedAt) < recentFailure)
+		finished := p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+		if p.DeletionTimestamp != nil || (finished && !agentFailed) {
 			continue
 		}
 		w := instrument.OwnerOf(p)
@@ -126,33 +203,72 @@ func (r *InstrumentationReconciler) rollUp(profile *v1.Instrumentation, pods []c
 		if g == nil {
 			g = &v1.InstrumentedWorkload{Namespace: p.Namespace, Kind: w.Kind, Name: w.Name, Revision: w.Revision, Mode: v1.InstrumentModeCanary, State: v1.WorkloadStateCanary}
 			if prev, ok := previous[k]; ok {
-				g.State, g.Reason, g.LastTransition = prev.State, prev.Reason, prev.LastTransition
+				g.State, g.LastTransition = prev.State, prev.LastTransition
+				if prev.State == v1.WorkloadStateReverted {
+					g.Reason = prev.Reason
+				}
 			}
 			groups[k] = g
 		}
-		g.Pods++
-		total++
+		if !finished {
+			g.Pods++
+			total++
+		}
 		if p.Annotations[v1.AnnotationInstrumentationMode] == v1.InstrumentModeAll {
 			g.Mode = v1.InstrumentModeAll
 			if g.State != v1.WorkloadStateReverted {
 				g.State = v1.WorkloadStateRolled
 			}
 		}
-		if g.State == v1.WorkloadStateReverted {
-			// Admitted with the agent in the moment between the revert and the
-			// webhook seeing it: replace it like the canary itself. Only pods
-			// created after the revert qualify; the reverted canary itself can
-			// still show up once more before its deletion reaches the cache.
-			if p.Annotations[v1.AnnotationInstrumentationMode] == v1.InstrumentModeCanary &&
-				g.LastTransition != nil && p.CreationTimestamp.After(g.LastTransition.Time) {
-				reverts = append(reverts, revert{pod: *p, workload: w, reason: g.Reason + " (replacement pod admitted before the revert was visible)"})
+		if finished {
+			// The Job creates the next pod itself; this one stays for its logs.
+			reason := "pod " + p.Name + ": agent init container failed, so the application never ran"
+			switch {
+			case g.State == v1.WorkloadStateReverted:
+			case canary:
+				g.State, g.Reason, g.LastTransition = v1.WorkloadStateReverted, "canary "+reason, &now
+				logf.FromContext(ctx).Info("canary reverted", "workload", w.Kind+"/"+w.Name, "namespace", p.Namespace, "pod", p.Name, "reason", g.Reason, "deletePod", false)
+			case troubles[k] == "":
+				g.Reason, troubles[k] = reason, reason
 			}
 			continue
 		}
-		if p.Annotations[v1.AnnotationInstrumentationMode] == v1.InstrumentModeCanary {
-			if reason, failing := canaryFailing(p, profile.MaxRestartsOrDefault()); failing {
+		if canary && g.State == v1.WorkloadStateReverted {
+			// Every failing canary of the revision goes, not only the first, and
+			// again on each pass until it is gone. A pod that was on trial when
+			// the revision was reverted stays on trial. A pod created after the
+			// revert was admitted before the webhook could see it: it goes even
+			// when it has not failed.
+			since := now.Time
+			if g.LastTransition != nil {
+				since = g.LastTransition.Time
+			}
+			reason, failing := r.canaryFailing(ctx, p, profile.MaxRestartsOrDefault(), since)
+			if !failing && p.CreationTimestamp.After(since) {
+				reason, failing = g.Reason+" (replacement pod admitted before the revert was visible)", true
+			}
+			if failing {
+				reverts = append(reverts, revert{pod: *p, workload: w, reason: reason})
+				if troubles[k] == "" {
+					troubles[k] = fmt.Sprintf("reverted, but pod %s still runs with the agent", p.Name)
+				}
+			}
+			continue
+		}
+		if canary {
+			if reason, failing := r.canaryFailing(ctx, p, profile.MaxRestartsOrDefault(), now.Time); failing {
 				g.State, g.Reason, g.LastTransition = v1.WorkloadStateReverted, reason, &now
 				reverts = append(reverts, revert{pod: *p, workload: w, reason: reason})
+				troubles[k] = reason
+				continue
+			}
+		}
+		if troubles[k] == "" {
+			if reason := podTrouble(p, now.Time); reason != "" {
+				troubles[k] = reason
+				if g.State != v1.WorkloadStateReverted {
+					g.Reason = reason
+				}
 			}
 		}
 	}
@@ -185,7 +301,79 @@ func (r *InstrumentationReconciler) rollUp(profile *v1.Instrumentation, pods []c
 		a, b := out.Workloads[i], out.Workloads[j]
 		return a.Namespace+"/"+a.Kind+"/"+a.Name+"/"+a.Revision < b.Namespace+"/"+b.Kind+"/"+b.Name+"/"+b.Revision
 	})
-	return out, reverts
+	failing := make([]string, 0, len(troubles))
+	for k, reason := range troubles {
+		failing = append(failing, k.ns+"/"+k.kind+"/"+k.name+": "+reason)
+	}
+	sort.Strings(failing)
+	return out, reverts, failing
+}
+
+// firstOf keeps a condition message short.
+func firstOf(items []string) string {
+	if len(items) == 1 {
+		return items[0]
+	}
+	return fmt.Sprintf("%s (and %d more)", items[0], len(items)-1)
+}
+
+// rejectedPods lists opted-in ReplicaSets of this profile whose pods the API
+// server refuses to create. No pod exists then, so nothing else in the status
+// shows it. StatefulSets and DaemonSets report this only through events, which
+// the operator does not read.
+func (r *InstrumentationReconciler) rejectedPods(ctx context.Context, profile *v1.Instrumentation, status v1.InstrumentationStatus) ([]string, error) {
+	var sets appsv1.ReplicaSetList
+	if err := r.List(ctx, &sets); err != nil {
+		return nil, err
+	}
+	current := &v1.Instrumentation{Status: status}
+	var out []string
+	for i := range sets.Items {
+		rs := &sets.Items[i]
+		if instrument.ModeOf(rs.Spec.Template.Labels) == "" || (rs.Spec.Replicas != nil && *rs.Spec.Replicas == 0) {
+			continue
+		}
+		message := ""
+		for _, c := range rs.Status.Conditions {
+			if c.Type == appsv1.ReplicaSetReplicaFailure && c.Status == corev1.ConditionTrue && c.Reason == "FailedCreate" {
+				message = c.Message
+			}
+		}
+		if message == "" {
+			continue
+		}
+		applies, err := r.appliesTo(ctx, profile, rs)
+		if err != nil {
+			return nil, err
+		}
+		owner := instrument.OwnerOf(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: rs.Spec.Template.Labels,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rs, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))}}})
+		// Pods of a reverted revision start without the agent.
+		if _, reverted := current.Reverted(rs.Namespace, owner.Kind, owner.Name, owner.Revision); !applies || reverted {
+			continue
+		}
+		if len(message) > 500 {
+			message = strings.ToValidUTF8(message[:500], "") + "..."
+		}
+		out = append(out, fmt.Sprintf("%s/%s/%s: pods cannot be created: %s", rs.Namespace, owner.Kind, owner.Name, message))
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// appliesTo mirrors the webhook's choice of profile for pods of a ReplicaSet.
+func (r *InstrumentationReconciler) appliesTo(ctx context.Context, profile *v1.Instrumentation, rs *appsv1.ReplicaSet) (bool, error) {
+	if ns, name := instrument.ProfileRef(rs.Spec.Template.Annotations); name != "" {
+		return name == profile.Name && (ns == profile.Namespace || (ns == "" && rs.Namespace == profile.Namespace)), nil
+	}
+	var local v1.InstrumentationList
+	if err := r.List(ctx, &local, client.InNamespace(rs.Namespace)); err != nil {
+		return false, err
+	}
+	if len(local.Items) == 1 {
+		return profile.Namespace == rs.Namespace && profile.Name == local.Items[0].Name, nil
+	}
+	return profile.Namespace == r.OperatorNamespace && profile.Name == webhook.DefaultProfileName, nil
 }
 
 // revertGrace keeps a fresh revert record even when nothing can be seen
@@ -244,13 +432,78 @@ func (r *InstrumentationReconciler) revisionStillRequests(w v1.InstrumentedWorkl
 	return false
 }
 
-// canaryFailing reports whether a canary pod's containers restarted too often
-// or sit in CrashLoopBackOff.
-func canaryFailing(p *corev1.Pod, maxRestarts int32) (string, bool) {
+// How long an instrumented pod may take, and how long a canary is on trial.
+const (
+	// startErrorDeadline is how long a container may stay in an image pull or
+	// configuration error. It covers about five pull attempts, so a registry
+	// hiccup does not count.
+	startErrorDeadline = 3 * time.Minute
+	// agentInitDeadline bounds the agent init container without any error: it
+	// copies one file, so all that can take minutes is a hanging image pull.
+	agentInitDeadline = 10 * time.Minute
+	// readyDeadline is how long an application may run without ever being Ready.
+	readyDeadline = 15 * time.Minute
+	// canaryTrial is how long after its containers start a canary is judged by
+	// restarts. Later restarts are not blamed on the agent.
+	canaryTrial = 30 * time.Minute
+	// shortRun is the run time after which the kubelet resets the restart
+	// back-off. Two shorter runs in a row are a crash loop.
+	shortRun = 10 * time.Minute
+	// recentFailure is how long a failure counts as current. A container that
+	// fails twice within it is in trouble, although the kubelet never backs off.
+	recentFailure = time.Hour
+)
+
+// startErrors are the waiting reasons of a container the kubelet cannot start.
+var startErrors = map[string]bool{
+	"ErrImagePull": true, "ImagePullBackOff": true, "InvalidImageName": true, "ErrImageNeverPull": true,
+	"ImageInspectError": true, "RegistryUnavailable": true, "SignatureValidationFailed": true,
+	"CreateContainerConfigError": true, "CreateContainerError": true, "RunContainerError": true,
+}
+
+// createErrors are the startErrors that the injected environment and mount can
+// cause in an application container. It never causes an image pull error there.
+var createErrors = map[string]bool{
+	"CreateContainerConfigError": true, "CreateContainerError": true, "RunContainerError": true,
+}
+
+// canaryFailing reports whether the agent is to blame for a canary pod's
+// trouble. at is the moment that decides whether the trial is over.
+//
+// An application that never starts or never becomes Ready may have been slow or
+// broken before, so that alone is no proof. It counts only when at least two pods of the same
+// revision without the agent are Ready and none is unready. (With one, an
+// application that keeps a standby replica unready would be blamed.)
+func (r *InstrumentationReconciler) canaryFailing(ctx context.Context, p *corev1.Pod, maxRestarts int32, at time.Time) (string, bool) {
+	now := r.now()
+	if reason := agentInitFailing(p, maxRestarts, now); reason != "" {
+		return "canary pod " + p.Name + reason, true
+	}
+	if c := neverReady(p, now); c != "" && r.siblingsReady(ctx, p) {
+		return fmt.Sprintf("canary pod %s: container %s is not ready %s after its start with the agent, pods without the agent are", p.Name, c, readyDeadline), true
+	}
+	statuses := instrumentedStatuses(p)
+	for _, cs := range statuses {
+		// RestartCount 0: a container that ran before did start with the agent.
+		if w := cs.State.Waiting; w != nil && createErrors[w.Reason] && cs.RestartCount == 0 && now.Sub(appStart(p)) >= startErrorDeadline && r.siblingsReady(ctx, p) {
+			return fmt.Sprintf("canary pod %s: container %s cannot start with the agent (%s), pods without the agent run", p.Name, cs.Name, w.Reason), true
+		}
+	}
+	if age := at.Sub(appStart(p)); age >= canaryTrial {
+		// Runs of shortRun and more are too long to reach maxRestarts within the
+		// trial, so they get one trial period per restart. Shorter runs would
+		// have: they started later and are not blamed on the agent.
+		for _, cs := range statuses {
+			last := cs.LastTerminationState.Terminated
+			if cs.RestartCount >= maxRestarts && age < time.Duration(maxRestarts)*canaryTrial &&
+				last != nil && last.ExitCode != 0 && last.FinishedAt.Sub(last.StartedAt.Time) >= shortRun {
+				return fmt.Sprintf("canary pod %s: container %s failed and restarted %d times with the agent", p.Name, cs.Name, cs.RestartCount), true
+			}
+		}
+		return "", false
+	}
 	var restarts int32
 	crash := ""
-	// The agent init container counts too: a bad agent image fails there.
-	statuses := append(append([]corev1.ContainerStatus(nil), p.Status.InitContainerStatuses...), p.Status.ContainerStatuses...)
 	for _, cs := range statuses {
 		restarts += cs.RestartCount
 		if cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" {
@@ -267,6 +520,223 @@ func canaryFailing(p *corev1.Pod, maxRestarts int32) (string, bool) {
 		return fmt.Sprintf("canary pod %s: container %s is crash-looping with the agent", p.Name, crash), true
 	}
 	return "", false
+}
+
+// podTrouble says what is wrong with an instrumented pod right now, whether or
+// not the agent causes it; "" when it looks healthy.
+func podTrouble(p *corev1.Pod, now time.Time) string {
+	if reason := agentInitFailing(p, 3, now); reason != "" {
+		return "pod " + p.Name + reason
+	}
+	for _, cs := range instrumentedStatuses(p) {
+		if crashLooping(cs, now) {
+			return fmt.Sprintf("pod %s: container %s is crash-looping", p.Name, cs.Name)
+		}
+		if w := cs.State.Waiting; w != nil && startErrors[w.Reason] && now.Sub(appStart(p)) >= startErrorDeadline {
+			return fmt.Sprintf("pod %s: container %s cannot start (%s)", p.Name, cs.Name, w.Reason)
+		}
+	}
+	if c := neverReady(p, now); c != "" {
+		return fmt.Sprintf("pod %s: container %s is not ready %s after its start", p.Name, c, readyDeadline)
+	}
+	return ""
+}
+
+// agentInitFailing says how the injected init container keeps a pod from
+// starting; "" when it does not. No trial period applies: until it completes,
+// the application cannot run.
+func agentInitFailing(p *corev1.Pod, maxRestarts int32, now time.Time) string {
+	var agent *corev1.ContainerStatus
+	statuses := map[string]*corev1.ContainerStatus{}
+	for i := range p.Status.InitContainerStatuses {
+		cs := &p.Status.InitContainerStatuses[i]
+		statuses[cs.Name] = cs
+		if cs.Name == instrument.InitContainerName {
+			agent = cs
+		}
+	}
+	if agent == nil || (agent.State.Terminated != nil && agent.State.Terminated.ExitCode == 0) {
+		return ""
+	}
+	// Restarts of a completed run come from a recreated pod sandbox (a node
+	// reboot), so only failed runs count.
+	last := agent.LastTerminationState.Terminated
+	if agent.State.Terminated != nil {
+		last = agent.State.Terminated
+	}
+	if agent.RestartCount >= maxRestarts && last != nil && last.ExitCode != 0 {
+		return fmt.Sprintf(": agent init container failed and restarted %d times", agent.RestartCount)
+	}
+	waiting := ""
+	if agent.State.Waiting != nil {
+		waiting = agent.State.Waiting.Reason
+	}
+	if waiting == "CrashLoopBackOff" {
+		return ": agent init container is crash-looping"
+	}
+
+	// Since when the pod waits for the agent: the sandbox is up and the init
+	// containers before it are through.
+	since, reached := podStart(p), false
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReadyToStartContainers && c.Status == corev1.ConditionTrue {
+			since, reached = latest(since, c.LastTransitionTime.Time), true
+		}
+	}
+	for _, c := range p.Spec.InitContainers {
+		if c.Name == instrument.InitContainerName {
+			break
+		}
+		cs := statuses[c.Name]
+		switch {
+		case cs != nil && cs.State.Terminated != nil && cs.State.Terminated.ExitCode == 0:
+			since = latest(since, cs.State.Terminated.FinishedAt.Time)
+		case cs != nil && cs.State.Running != nil && cs.Started != nil && *cs.Started && c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways:
+			since = latest(since, cs.State.Running.StartedAt.Time)
+		default:
+			reached = false
+		}
+	}
+	switch blocked := now.Sub(since); {
+	case startErrors[waiting] && blocked >= startErrorDeadline:
+		return fmt.Sprintf(": agent init container cannot start (%s)", waiting)
+	case reached && blocked >= agentInitDeadline:
+		return fmt.Sprintf(": agent init container has not finished after %s", agentInitDeadline)
+	}
+	return ""
+}
+
+// neverReady names an instrumented container that has run for readyDeadline
+// without a restart and without the pod ever being Ready.
+func neverReady(p *corev1.Pod, now time.Time) string {
+	for _, c := range p.Status.Conditions {
+		if c.Type != corev1.PodReady || c.Status == corev1.ConditionTrue {
+			continue
+		}
+		for _, cs := range instrumentedStatuses(p) {
+			run := cs.State.Running
+			// A pod that was Ready before lost it after the container started.
+			if run != nil && !cs.Ready && cs.RestartCount == 0 && now.Sub(run.StartedAt.Time) >= readyDeadline && !c.LastTransitionTime.After(run.StartedAt.Time) {
+				return cs.Name
+			}
+		}
+	}
+	return ""
+}
+
+// siblingsReady compares a canary with the pods of its revision that run the
+// same template without the agent.
+func (r *InstrumentationReconciler) siblingsReady(ctx context.Context, p *corev1.Pod) bool {
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, client.InNamespace(p.Namespace), client.HasLabels{v1.LabelInstrumentJava}); err != nil {
+		return false
+	}
+	own, ready := instrument.OwnerOf(p), 0
+	for i := range pods.Items {
+		s := &pods.Items[i]
+		if s.Labels[v1.LabelInstrumented] != "" || s.DeletionTimestamp != nil || own.OwnerUID == "" || instrument.OwnerOf(s) != own {
+			continue
+		}
+		if !podReady(s) {
+			return false
+		}
+		ready++
+	}
+	return ready >= 2
+}
+
+// crashLooping also covers the short runs between two back-offs, so the status
+// does not flip to healthy on every restart.
+func crashLooping(cs corev1.ContainerStatus, now time.Time) bool {
+	if cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" {
+		return true
+	}
+	last := cs.LastTerminationState.Terminated
+	if cs.RestartCount < 2 || last == nil {
+		return false
+	}
+	limit := shortRun
+	if last.ExitCode != 0 {
+		limit = recentFailure
+	}
+	return last.FinishedAt.Sub(last.StartedAt.Time) < limit &&
+		(cs.State.Running == nil || now.Sub(cs.State.Running.StartedAt.Time) < limit)
+}
+
+// failedInAgentInit reports whether the agent init container failed a pod that
+// does not restart its containers (Jobs, bare pods), and when. Such a pod goes
+// to phase Failed at once. A pod the kubelet or a drain stopped, also with a
+// non-zero exit code, does not count.
+func failedInAgentInit(p *corev1.Pod) (time.Time, bool) {
+	if p.Status.Phase != corev1.PodFailed || p.Spec.RestartPolicy != corev1.RestartPolicyNever || p.Status.Reason != "" {
+		return time.Time{}, false
+	}
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.DisruptionTarget && c.Status == corev1.ConditionTrue {
+			return time.Time{}, false
+		}
+	}
+	for _, cs := range p.Status.InitContainerStatuses {
+		if t := cs.State.Terminated; cs.Name == instrument.InitContainerName && t != nil && t.ExitCode != 0 {
+			return t.FinishedAt.Time, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// instrumentedStatuses returns the statuses of the containers that carry the
+// agent: the ones that mount its volume. Sidecars do not.
+func instrumentedStatuses(p *corev1.Pod) []corev1.ContainerStatus {
+	agent := map[string]bool{}
+	for _, c := range p.Spec.Containers {
+		for _, m := range c.VolumeMounts {
+			if m.Name == instrument.VolumeName {
+				agent[c.Name] = true
+			}
+		}
+	}
+	var out []corev1.ContainerStatus
+	for _, cs := range p.Status.ContainerStatuses {
+		if agent[cs.Name] {
+			out = append(out, cs)
+		}
+	}
+	return out
+}
+
+func podStart(p *corev1.Pod) time.Time {
+	if p.Status.StartTime != nil {
+		return p.Status.StartTime.Time
+	}
+	return p.CreationTimestamp.Time
+}
+
+// appStart is when the application containers could first start: when the agent
+// init container finished. After a sandbox was recreated that time is a new
+// one, so the pod's own start counts then.
+func appStart(p *corev1.Pod) time.Time {
+	for _, cs := range p.Status.InitContainerStatuses {
+		if cs.Name == instrument.InitContainerName && cs.RestartCount == 0 && cs.State.Terminated != nil {
+			return latest(podStart(p), cs.State.Terminated.FinishedAt.Time)
+		}
+	}
+	return podStart(p)
+}
+
+func latest(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}
+
+func podReady(p *corev1.Pod) bool {
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 func statusEqual(a, b v1.InstrumentationStatus) bool {
@@ -298,6 +768,9 @@ func (r *InstrumentationReconciler) now() time.Time {
 
 // SetupWithManager watches Instrumentations and the pods that carry an agent.
 func (r *InstrumentationReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.OperatorNamespace == "" {
+		r.OperatorNamespace = os.Getenv("POD_NAMESPACE")
+	}
 	podToProfile := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
 		ref := obj.GetAnnotations()[v1.AnnotationInstrumentation]
 		if ref == "" {
@@ -319,21 +792,26 @@ func (r *InstrumentationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			CreateFunc: func(event.CreateEvent) bool { return true },
 			DeleteFunc: func(event.DeleteEvent) bool { return true },
 			UpdateFunc: func(e event.UpdateEvent) bool {
-				// Only status changes matter: restarts, phase, deletion.
 				o, n := e.ObjectOld.(*corev1.Pod), e.ObjectNew.(*corev1.Pod)
-				return o.Status.Phase != n.Status.Phase || restarts(o) != restarts(n) || (o.DeletionTimestamp == nil) != (n.DeletionTimestamp == nil)
+				return podDigest(o) != podDigest(n)
 			},
 		})).
 		Complete(r)
 }
 
-func restarts(p *corev1.Pod) int32 {
-	var n int32
-	for _, cs := range p.Status.InitContainerStatuses {
-		n += cs.RestartCount
+// podDigest holds what the controller judges a pod by: phase, deletion,
+// readiness, and per container the restarts and why it is waiting.
+func podDigest(p *corev1.Pod) string {
+	var b strings.Builder
+	fmt.Fprint(&b, p.Status.Phase, p.DeletionTimestamp != nil, podReady(p))
+	for _, list := range [][]corev1.ContainerStatus{p.Status.InitContainerStatuses, p.Status.ContainerStatuses} {
+		for _, cs := range list {
+			waiting := ""
+			if cs.State.Waiting != nil {
+				waiting = cs.State.Waiting.Reason
+			}
+			fmt.Fprint(&b, "|", cs.Name, cs.Ready, " ", cs.RestartCount, waiting, cs.State.Terminated != nil)
+		}
 	}
-	for _, cs := range p.Status.ContainerStatuses {
-		n += cs.RestartCount
-	}
-	return n
+	return b.String()
 }

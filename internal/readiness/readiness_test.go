@@ -447,3 +447,68 @@ func TestLanguageAnnotationOnThePodTemplateWins(t *testing.T) {
 		t.Errorf("got %s from %s", got.Language, got.LanguageSource)
 	}
 }
+
+// The operator skips a pod that has another agent, so its own webhook must not
+// be reported as a second injector, whatever the release is called.
+func TestOwnWebhookIsNoForeignVendor(t *testing.T) {
+	webhook := func(config, hook, service string) admissionv1.MutatingWebhookConfiguration {
+		return admissionv1.MutatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: config}, Webhooks: []admissionv1.MutatingWebhook{{
+			Name: hook, Rules: podCreate(), ClientConfig: admissionv1.WebhookClientConfig{Service: &admissionv1.ServiceReference{Namespace: "collectorctrl-apm", Name: service}}}}}
+	}
+	own := webhook("acme-java", "java.instrumentation.collectorctrl.io", "acme-webhook")
+	datadog := env("JAVA_TOOL_OPTIONS", "-javaagent:/dd/dd-java-agent.jar")
+	analyse := func(e []corev1.EnvVar, hooks ...admissionv1.MutatingWebhookConfiguration) Container {
+		in := Input{Template: tmpl(corev1.Container{Name: "app", Image: "acme/a", Command: []string{"java"}, Env: e}), Injectors: ClassifyWebhooks(hooks), InjectorsChecked: true}
+		in.Template.Labels = map[string]string{LabelInstrumentJava: "true"}
+		return one(t, in)
+	}
+	res := analyse(datadog, own)
+	if res.Verdict != VerdictInstrumented || hasCode(res, CodeInjectorAddsVendor, "acme-java") {
+		t.Errorf("Datadog workload that opted in: %s %+v", res.Verdict, res.Findings)
+	}
+	if len(res.SelectedBy) != 1 {
+		t.Errorf("the webhook decision needs every injector that selects the pod: %v", res.SelectedBy)
+	}
+	res = analyse(nil, own)
+	if res.Verdict != VerdictReview || hasCode(res, CodeInjectorSelects, "acme-java") {
+		t.Errorf("plain workload that opted in: %s %+v", res.Verdict, res.Findings)
+	}
+	// Another vendor's webhook in a namespace named after CollectorCtrl still counts.
+	res = analyse(nil, webhook("dd", "datadog.webhook.lib.injection", "datadog"))
+	if len(res.SelectedBy) != 1 || !hasCode(res, CodeInjectorSelects, "dd") {
+		t.Errorf("foreign injector: %v %+v", res.SelectedBy, res.Findings)
+	}
+}
+
+// CRIT-3: applications configure exporter endpoints too.
+func TestOTelEndpointsCarryNoCredentials(t *testing.T) {
+	c := corev1.Container{Name: "app", Image: "acme/a", Env: env(
+		"OTEL_EXPORTER_OTLP_ENDPOINT", "https://user:SECRET@otlp.example.com:4318/SECRET?k=SECRET",
+		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "https://user:SEC/RET@otlp.example.com",
+		"OTEL_RESOURCE_ATTRIBUTES", "vcs.url=https://bot:SECRET@git.example.com/a,team=pay")}
+	got := map[string]OTelVar{}
+	for _, v := range one(t, Input{Template: tmpl(c)}).OTelEnv {
+		got[v.Name] = v
+	}
+	if v := got["OTEL_EXPORTER_OTLP_ENDPOINT"]; v.Value != "https://otlp.example.com:4318" {
+		t.Errorf("%+v", v)
+	}
+	if v := got["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"]; v.Value != "" || !v.Redacted {
+		t.Errorf("%+v", v)
+	}
+	if v := got["OTEL_RESOURCE_ATTRIBUTES"]; v.Value != "vcs.url=https://git.example.com/a,team=pay" {
+		t.Errorf("%+v", v)
+	}
+}
+
+func TestOnlyWebhookLabelValuesRequestInjection(t *testing.T) {
+	for value, want := range map[string]bool{"true": true, "canary": true, "all": false, "yes": false, "True": false, " true": false} {
+		got := false
+		for _, r := range detectRequests(&evidence{labels: map[string]string{LabelInstrumentJava: value}}, nil) {
+			got = got || r.Vendor == "collectorctrl"
+		}
+		if got != want {
+			t.Errorf("label %q: request = %v, want %v", value, got, want)
+		}
+	}
+}

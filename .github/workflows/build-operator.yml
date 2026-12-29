@@ -40,6 +40,8 @@ jobs:
           go mod tidy
           git diff --exit-code go.mod go.sum
 
+      # go test in here also covers hack/repo_test.go: chart guards, docs and
+      # release gate (needs the Helm binary installed above).
       - name: Format, vet, race tests, licence headers, Helm lint
         run: make verify
 
@@ -154,3 +156,15 @@ jobs:
             --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/build-operator.yml@${GITHUB_REF}" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
           echo "Signed $image" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    # Chart, manifests and GitHub Release only once this tag's tests passed and
+    # its image is published.
+    name: Release
+    needs: image
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write # create the GitHub Release
+      packages: write # push the chart to GHCR
+      id-token: write # keyless cosign signing
+    uses: ./.github/workflows/release.yml
