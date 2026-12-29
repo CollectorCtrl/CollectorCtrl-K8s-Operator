@@ -107,9 +107,25 @@ type Client struct {
 	loggedConnected bool
 	loggedError     string
 	loggedOnce      bool
+	connects        chan struct{}
 }
 
-func NewClient(cfg ClientConfig) *Client { return &Client{config: cfg} }
+// Errors of the cluster reports. The report was not delivered; send it again.
+var (
+	ErrNotConnected = errors.New("not connected to the CollectorCtrl server")
+	ErrNotSent      = errors.New("report still waits for the connection to send it")
+)
+
+// sendTimeout bounds the wait for the transport to take a cluster report.
+var sendTimeout = 10 * time.Second
+
+func NewClient(cfg ClientConfig) *Client {
+	return &Client{config: cfg, connects: make(chan struct{}, 1)}
+}
+
+// Connects receives a value after the connection was (re)established. The
+// server may have missed or lost earlier reports by then.
+func (c *Client) Connects() <-chan struct{} { return c.connects }
 
 // TLSConfig trusts system CAs and optionally an additional PEM CA bundle.
 // There is intentionally no skip-verification option.
@@ -170,7 +186,11 @@ func (c *Client) Start(ctx context.Context) error {
 				c.mu.Lock()
 				c.ackPending = c.credential != ""
 				c.mu.Unlock()
-				_ = c.sendCredentialAck()
+				_, _ = c.sendCredentialAck()
+				select {
+				case c.connects <- struct{}{}:
+				default:
+				}
 			},
 			OnConnectFailed: func(_ context.Context, err error) {
 				c.logState(false, err)
@@ -204,7 +224,7 @@ func (c *Client) Start(ctx context.Context) error {
 					c.mu.Lock()
 					c.ackPending = true
 					c.mu.Unlock()
-					_ = c.sendCredentialAck()
+					_, _ = c.sendCredentialAck()
 					return
 				}
 				if msg.CustomMessage != nil && msg.CustomMessage.Capability == "collectorctrl" && msg.CustomMessage.Type == "emergency" {
@@ -264,22 +284,24 @@ func (c *Client) Stop() {
 	})
 }
 
-func (c *Client) sendCredentialAck() error {
+// sendCredentialAck queues the acknowledgement if one is due. The channel
+// closes when the transport has taken the message that is queued now.
+func (c *Client) sendCredentialAck() (<-chan struct{}, error) {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 	c.mu.RLock()
 	pending := c.ackPending
 	c.mu.RUnlock()
 	if !pending {
-		return nil
+		return nil, nil
 	}
-	_, err := c.client.SendCustomMessage(&protobufs.CustomMessage{Capability: "credentials", Type: "agent_credential_ack"})
+	sent, err := c.client.SendCustomMessage(&protobufs.CustomMessage{Capability: "credentials", Type: "agent_credential_ack"})
 	if err == nil {
 		c.mu.Lock()
 		c.ackPending = false
 		c.mu.Unlock()
 	}
-	return err
+	return sent, err
 }
 
 func readinessHealth(o Observation) *protobufs.ComponentHealth {
@@ -304,7 +326,7 @@ func (c *Client) Report(o Observation) error {
 	if authError != nil {
 		return authError
 	}
-	if err := c.sendCredentialAck(); err != nil {
+	if _, err := c.sendCredentialAck(); err != nil {
 		if errors.Is(err, opampcltypes.ErrCustomMessagePending) {
 			return nil
 		}
@@ -316,7 +338,7 @@ func (c *Client) Report(o Observation) error {
 	if !c.Connected() {
 		return nil
 	}
-	payload, err := json.Marshal(o)
+	payload, err := json.Marshal(cleanObservation(o))
 	if err != nil {
 		return err
 	}
@@ -356,17 +378,18 @@ type CollectorCandidate struct {
 	Monitored   bool   `json:"monitored,omitempty"`
 }
 
-// ReportInventory sends a cluster inventory snapshot. It is a no-op while the
-// transport is disconnected.
+// ReportInventory sends a cluster inventory snapshot. It returns nil only when
+// the snapshot was handed to the transport.
 func (c *Client) ReportInventory(inv ClusterInventory) error {
-	return c.sendClusterMessage("k8s_cluster_inventory_v1", inv,
+	return c.sendClusterMessage("k8s_cluster_inventory_v1", cleanInventory(inv),
 		fmt.Sprintf("Cluster inventory: %d collector-like workloads", len(inv.Collectors)))
 }
 
-// ReportReadiness sends an instrumentation readiness report. Health is left
-// to the inventory, which reports every minute.
+// ReportReadiness sends an instrumentation readiness report. It returns nil
+// only when the report was handed to the transport. Health is left to the
+// inventory, which reports every minute.
 func (c *Client) ReportReadiness(rep InstrumentationReadiness) error {
-	return c.sendClusterMessage("k8s_instrumentation_readiness_v1", rep, "")
+	return c.sendClusterMessage("k8s_instrumentation_readiness_v1", CleanReadiness(rep), "")
 }
 
 func (c *Client) sendClusterMessage(msgType string, body any, health string) error {
@@ -379,29 +402,46 @@ func (c *Client) sendClusterMessage(msgType string, body any, health string) err
 	if authError != nil {
 		return authError
 	}
-	if err := c.sendCredentialAck(); err != nil {
-		if errors.Is(err, opampcltypes.ErrCustomMessagePending) {
-			return nil
-		}
-		return err
-	}
 	if health != "" {
 		if err := c.client.SetHealth(&protobufs.ComponentHealth{Healthy: true, Status: health}); err != nil {
 			return err
 		}
 	}
 	if !c.Connected() {
-		return nil
+		return ErrNotConnected
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
-	_, err = c.client.SendCustomMessage(&protobufs.CustomMessage{Capability: "collectorctrl", Type: msgType, Data: payload})
-	if errors.Is(err, opampcltypes.ErrCustomMessagePending) {
-		return nil
+	return c.handOver(&protobufs.CustomMessage{Capability: "collectorctrl", Type: msgType, Data: payload})
+}
+
+// handOver queues a message and waits until the transport takes it. The
+// transport holds one custom message at a time, so an earlier one (the
+// credential acknowledgement, the inventory) has to leave first.
+func (c *Client) handOver(msg *protobufs.CustomMessage) error {
+	timeout := time.NewTimer(sendTimeout)
+	defer timeout.Stop()
+	for {
+		queued := false
+		sent, err := c.sendCredentialAck()
+		if err == nil {
+			sent, err = c.client.SendCustomMessage(msg)
+			queued = err == nil
+		}
+		if err != nil && !errors.Is(err, opampcltypes.ErrCustomMessagePending) {
+			return err
+		}
+		select {
+		case <-sent:
+			if queued {
+				return nil
+			}
+		case <-timeout.C:
+			return ErrNotSent
+		}
 	}
-	return err
 }
 
 // InstrumentationReadiness is the cluster-scoped readiness report
@@ -445,7 +485,10 @@ type InstrumentationState struct {
 	Profile   string `json:"profile,omitempty"`   // namespace/name of the Instrumentation used
 	State     string `json:"state"`               // pending, canary, rolled-out, reverted, skipped
 	Pods      int    `json:"pods"`                // running pods carrying the agent
-	Reason    string `json:"reason,omitempty"`    // skip or revert reason
+	// RunningPods is the total to compare Pods with (0.9.1; older servers
+	// ignore it, so Reason also says it in words when the two differ).
+	RunningPods int    `json:"running_pods"`
+	Reason      string `json:"reason,omitempty"` // "<code>: <text>" or text: why skipped or reverted, or what is left to do
 }
 
 func keyVal(k, v string) *protobufs.KeyValue {

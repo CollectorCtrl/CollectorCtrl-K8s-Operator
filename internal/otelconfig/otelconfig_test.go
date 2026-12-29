@@ -222,3 +222,44 @@ service:
 		t.Fatalf("endpoints: %v", hosts)
 	}
 }
+
+// CRIT-3: only scheme, host and port may leave the cluster.
+func TestPublicEndpoint(t *testing.T) {
+	for raw, want := range map[string]string{
+		"gateway:4317":                              "gateway:4317",
+		"eu2.coralogix.com":                         "eu2.coralogix.com",
+		"dns:///gw.obs.svc:4317":                    "dns:///gw.obs.svc:4317",
+		"https://user:SECRET@h.example:4318":        "https://h.example:4318",
+		"https://h.example/receiver/v1/http/SECRET": "https://h.example",
+		"https://h.example?api_key=SECRET":          "https://h.example",
+		"https://h.example#SECRET":                  "https://h.example",
+		"user:SE@CRET@h.example:1/x":                "h.example:1",
+		"http://[::1]:4318/SECRET":                  "http://[::1]:4318",
+		"tcp://u:SECRET@a:9000,b:9000?password=x":   "tcp://a:9000,b:9000",
+		// References stay, their default values do not.
+		"${env:BACKEND}": "${env:BACKEND}",
+		"${env:BACKEND:-https://u:SECRET@h/SECRET}":     "${env:BACKEND}",
+		"https://${env:HOST:-SECRET}:4318/SECRET":       "https://${env:HOST}:4318",
+		"https://${env:USER}:${env:PASS}@h.example:1/x": "https://h.example:1",
+		"https://h.example/${env:TOKEN}":                "https://h.example",
+		"${https://u:SECRET@conf.example/endpoint}":     "${...}",
+		"http://$(HOST_IP):4318":                        "http://$(HOST_IP):4318",
+		"$BACKEND":                                      "$BACKEND",
+		// Unreadable: nothing is better than half a password.
+		"https://user:SEC/RET@h.example":                  "",
+		"Endpoint=sb://h.example/;SharedAccessKey=SECRET": "",
+		"https://user:12345/SECRET@h.example":             "",
+		"https:///SECRET":                                 "",
+		"https://user:SECRET:x":                           "",
+		"${env:BROKEN:-SECRET":                            "",
+		"":                                                "",
+	} {
+		if got := PublicEndpoint(raw); got != want {
+			t.Errorf("%q: got %q want %q", raw, got, want)
+		}
+	}
+	// A reference outside host and port no longer hides the host.
+	if e := parseEndpoint("otlp", "https://gw.obs:4318/${env:TOKEN}"); e.Host != "gw.obs" || e.Port != "4318" || e.Unresolved {
+		t.Errorf("%+v", e)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -96,22 +97,41 @@ func (o *ClusterObserver) Start(ctx context.Context) error {
 			o.client.Stop()
 		}
 	}()
-	for {
-		if err := o.report(ctx, interval); err != nil {
-			log.Error(err, "cluster inventory not reported")
+	// The client logs every connection change, so waiting for it is no news here.
+	failed := func(err error, msg string) {
+		if err != nil && !errors.Is(err, opamp.ErrNotConnected) {
+			log.Error(err, msg)
 		}
+	}
+	for {
+		failed(o.report(ctx, interval), "cluster inventory not reported; retrying")
 		if o.ReadinessEnabled {
-			if err := o.reportReadiness(ctx); err != nil {
-				log.Error(err, "instrumentation readiness not reported")
-			}
+			failed(o.reportReadiness(ctx), "instrumentation readiness not reported; retrying")
+		}
+		var connects <-chan struct{}
+		if o.client != nil {
+			connects = o.client.Connects()
 		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+		case <-connects:
+			// The server may have restarted or lost what was in flight: send
+			// again, whatever was sent before.
+			o.lastReadiness = time.Time{}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(reconnectPause):
+			}
 		}
 	}
 }
+
+// reconnectPause delays the reports after a (re)connect, so that a connection
+// that keeps dropping does not cause one cluster scan after another.
+var reconnectPause = 2 * time.Second
 
 func (o *ClusterObserver) clusterName() string {
 	if o.ClusterName != "" {
@@ -131,6 +151,9 @@ func (o *ClusterObserver) ensureClient(ctx context.Context) (*opamp.Client, erro
 	}
 	if r.ClusterID == "" {
 		return nil, fmt.Errorf("cluster identity is unavailable; set CLUSTER_ID")
+	}
+	if len(r.ClusterID) > 253 { // the server drops every report with a longer one
+		return nil, fmt.Errorf("CLUSTER_ID is longer than 253 characters")
 	}
 	cfg := opamp.ClientConfig{
 		Endpoint: endpoint, TLSConfig: r.TLSConfig, CredentialDirectory: r.CredentialDirectory,
@@ -194,7 +217,7 @@ func (o *ClusterObserver) reportReadiness(ctx context.Context) error {
 		return err
 	}
 	if err := c.ReportReadiness(rep); err != nil {
-		return err
+		return err // not recorded as sent, so the next pass tries again
 	}
 	o.lastReadiness, o.lastReadinessSum = time.Now(), sum
 	return nil
