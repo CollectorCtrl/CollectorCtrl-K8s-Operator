@@ -246,6 +246,24 @@ done
 [ "${PODS:-0}" = "2" ] || fail "Instrumentation status reports ${PODS:-0} pods, want 2"
 echo "Webhook ok: merged flags, exporter set, canary limited to one pod, foreign agent left alone, status rolled up"
 
+step "Webhook: a direct caller gets a reference, never the ConfigMap value"
+kubectl -n shop create configmap db --from-literal=url=e2e-canary-value
+kubectl -n "$NS" port-forward "svc/${RELEASE}-webhook" 19443:443 >/dev/null 2>&1 &
+FORWARD=$!
+REVIEW='{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"uid":"1","kind":{"group":"","version":"v1","kind":"Pod"},"resource":{"group":"","version":"v1","resource":"pods"},"namespace":"shop","operation":"CREATE","object":{"apiVersion":"v1","kind":"Pod","metadata":{"name":"x","labels":{"collectorctrl.io/instrument-java":"true"}},"spec":{"containers":[{"name":"a","image":"a","command":["java"],"env":[{"name":"JAVA_TOOL_OPTIONS","valueFrom":{"configMapKeyRef":{"name":"db","key":"url"}}}]}]}}}}'
+PATCH=""
+for _ in $(seq 1 15); do
+  PATCH="$(curl -sk --noproxy '*' --max-time 10 -H 'Content-Type: application/json' -d "$REVIEW" "https://127.0.0.1:19443/mutate-pod-java" | sed -n 's/.*"patch":"\([^"]*\)".*/\1/p' | base64 -d)" || true
+  [ -n "$PATCH" ] && break
+  sleep 2
+done
+kill "$FORWARD" 2>/dev/null || true
+case "$PATCH" in
+  *e2e-canary-value*) fail "the webhook returned a ConfigMap value" ;;
+  *COLLECTORCTRL_JAVA_TOOL_OPTIONS*) echo "No leak: the answer refers to the ConfigMap" ;;
+  *) fail "unexpected webhook answer: ${PATCH:-none}" ;;
+esac
+
 step "Canary revert: a broken agent image reverts the revision once and stays reverted"
 kubectl apply -f - <<'EOF2'
 apiVersion: collectorctrl.io/v1alpha1

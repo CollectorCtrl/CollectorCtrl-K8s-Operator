@@ -11,7 +11,6 @@ package registry
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -57,8 +56,8 @@ type Reader struct {
 	TTL time.Duration
 
 	mu       sync.Mutex
-	cache    map[string]cacheEntry
-	inflight map[string]*fetchCall
+	cache    map[cacheKey]cacheEntry
+	inflight map[cacheKey]*fetchCall
 	// scheme is https; tests point it at a plain httptest server.
 	scheme string
 }
@@ -86,6 +85,13 @@ const (
 
 // ErrBusy is returned when too many images are being read at once.
 var ErrBusy = errors.New("too many registry reads in progress")
+
+// cacheKey separates results by credential: what one profile's credentials can
+// read must not be served to a profile without them.
+type cacheKey struct {
+	image string
+	cred  Credentials
+}
 
 // NewReader returns a Reader with sane timeouts.
 func NewReader() *Reader {
@@ -203,11 +209,9 @@ func (r *Reader) Config(ctx context.Context, image string, creds CredentialSourc
 		return ImageConfig{}, err
 	}
 	cred := credentialsFor(ref, creds)
-	key := ref.String()
+	key := cacheKey{image: ref.String()}
 	if cred != nil {
-		// What one profile's credentials can read must not be served to
-		// a profile without them.
-		key += fmt.Sprintf(" %x", sha256.Sum256([]byte(cred.Username+"\x00"+cred.Password)))
+		key.cred = *cred
 	}
 	r.mu.Lock()
 	if e, ok := r.cache[key]; ok && time.Now().Before(e.expires) {
@@ -222,7 +226,7 @@ func (r *Reader) Config(ctx context.Context, image string, creds CredentialSourc
 		}
 		call = &fetchCall{done: make(chan struct{})}
 		if r.inflight == nil {
-			r.inflight = map[string]*fetchCall{}
+			r.inflight = map[cacheKey]*fetchCall{}
 		}
 		r.inflight[key] = call
 		go r.run(key, ref, cred, call) //nolint:gosec // G118: the fetch is shared and outlives this caller; run sets its own deadline
@@ -237,7 +241,7 @@ func (r *Reader) Config(ctx context.Context, image string, creds CredentialSourc
 }
 
 // run performs one fetch and stores its result.
-func (r *Reader) run(key string, ref Reference, cred *Credentials, call *fetchCall) {
+func (r *Reader) run(key cacheKey, ref Reference, cred *Credentials, call *fetchCall) {
 	ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
 	defer cancel()
 	call.cfg, call.err = r.fetch(ctx, ref, nil)
@@ -259,7 +263,7 @@ func (r *Reader) run(key string, ref Reference, cred *Credentials, call *fetchCa
 	}
 	r.mu.Lock()
 	if r.cache == nil || len(r.cache) > 4096 {
-		r.cache = map[string]cacheEntry{}
+		r.cache = map[cacheKey]cacheEntry{}
 	}
 	r.cache[key] = cacheEntry{cfg: call.cfg, err: call.err, expires: time.Now().Add(ttl)}
 	delete(r.inflight, key)

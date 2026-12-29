@@ -23,4 +23,7 @@ jobs:
           fail-on-severity: high
           # Licences compatible with distributing an Apache-2.0 operator image.
           allow-licenses: Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC, MPL-2.0, Unlicense, CC0-1.0, 0BSD
+          # BSD-3-Clause plus the Go project's patent grant, which GitHub reports
+          # as a separate licence.
+          allow-dependencies-licenses: pkg:golang/golang.org/x/net, pkg:golang/golang.org/x/sys
           comment-summary-in-pr: on-failure
