@@ -33,7 +33,7 @@
             },
             "exporterEndpoint": {
               "type": "string",
-              "pattern": "^$|^(https?|grpc)://.+$"
+              "pattern": "^$|^https?://[^\\s/?#]+(/[^\\s?#]*)?$"
             },
             "exporterProtocol": {
               "enum": [

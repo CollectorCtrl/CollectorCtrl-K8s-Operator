@@ -32,6 +32,9 @@ fail() {
   exit 1
 }
 step() { echo; echo "==> $*"; }
+# Pods named in the operator's "canary reverted" lines (stdin), each once: the
+# operator logs a pod again until it sees that the pod is being deleted.
+reverted_pods() { sed -n 's/.*canary reverted.*"pod": *"\([^"]*\)".*/\1/p' | sort -u; }
 
 step "Sample workloads: an opted-in collector, an OTLP receiver and two applications"
 kubectl create namespace observability --dry-run=client -o yaml | kubectl apply -f -
@@ -152,6 +155,7 @@ can() { kubectl auth can-i --as="$SA" "$@" >/dev/null 2>&1; }
 for want in "list deployments.apps -A" "watch pods -A" "list configmaps -A" "list services -A" \
   "list namespaces" "list mutatingwebhookconfigurations.admissionregistration.k8s.io" "get namespaces/kube-system" \
   "list instrumentations.collectorctrl.io -A" "patch instrumentations.collectorctrl.io --subresource=status -A" "delete pods -A" \
+  "create pods --subresource=eviction -A" \
   "update mutatingwebhookconfigurations.admissionregistration.k8s.io/${RELEASE}-java"; do
   # shellcheck disable=SC2086
   can $want || fail "missing permission: $want"
@@ -281,11 +285,11 @@ kubectl -n shop get pod "$FLAKY" -o jsonpath='{.metadata.annotations.collectorct
 [ -z "$(kubectl -n shop get pod "$FLAKY" -o jsonpath='{.spec.initContainers}')" ] || fail "replacement pod still has the agent"
 kubectl -n shop delete pod "$FLAKY" --wait=false; sleep 20
 kubectl -n shop rollout status deploy/flaky --timeout=120s || fail "flaky did not recover after pod deletion"
-REVERTS="$(kubectl -n "$NS" logs "deploy/${RELEASE}" | grep -c 'canary reverted' || true)"
-[ "$REVERTS" = "1" ] || fail "expected exactly one revert, saw $REVERTS"
+REVERTED="$(kubectl -n "$NS" logs "deploy/${RELEASE}" | reverted_pods)"
+[ "$(grep -c . <<<"$REVERTED")" = "1" ] || fail "expected exactly one reverted pod, saw: ${REVERTED:-none}"
 ST="$(kubectl -n shop get instrumentation broken-agent -o jsonpath='{.status.workloads[0].state}')"
 [ "$ST" = "reverted" ] || fail "revert record lost after pod recreation (state: ${ST:-none})"
-echo "Revert ok: one revert, replacement pods start without the agent, record kept"
+echo "Revert ok: one pod reverted, replacement pods start without the agent, record kept"
 
 step "Canary revert: an agent image that cannot be pulled does not keep the application down"
 kubectl create namespace no-registry --dry-run=client -o yaml | kubectl apply -f -

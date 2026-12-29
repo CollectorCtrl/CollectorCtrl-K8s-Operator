@@ -24,7 +24,7 @@ There are three ways to configure the operator:
 | `readiness.excludeNamespaces` | `kube-system`, `kube-public`, `kube-node-lease` | Namespaces never scanned. The operator's own namespace is always skipped |
 | `instrumentation.enabled` | `false` | Java auto-instrumentation: pod webhook (`failurePolicy: Ignore`), `Instrumentation` controller and extra RBAC ([auto-instrumentation.md](auto-instrumentation.md#permissions)). Needs `rbac.clusterScoped=true` |
 | `instrumentation.defaultProfile.create` | `false` | Create the `default` `Instrumentation` in the release namespace |
-| `instrumentation.defaultProfile.exporterEndpoint` | `""` | OTLP endpoint for the default profile. Required when it is created |
+| `instrumentation.defaultProfile.exporterEndpoint` | `""` | OTLP endpoint for the default profile, `http://` or `https://` also with protocol `grpc`. Required when it is created |
 | `instrumentation.defaultProfile.exporterProtocol`, `propagators`, `sampler`, `resourceAttributes`, `javaImage`, `readImageConfig`, `registryCredentialsSecret`, `canary` | see `values.yaml` | The default profile's spec, field for field |
 | `instrumentation.registryCredentialSecrets` | `[]` | `dockerconfigjson` Secret names profiles may use; the operator gets `get` on exactly these |
 | `instrumentation.excludeNamespaces` | `kube-system`, `kube-public`, `kube-node-lease` | Namespaces the webhook never sees (the release namespace is always excluded) |
@@ -48,7 +48,7 @@ There are three ways to configure the operator:
 | `serviceAccount.create`, `name`, `annotations` | `true`, generated, `{}` | Service account |
 
 The chart checks the `instrumentation` section against `values.schema.json`: an unknown key (including a misspelled
-`instrumentation`), a wrong type or an endpoint without `http://`, `https://` or `grpc://` stops the install with a
+`instrumentation`), a wrong type or an endpoint that is not an `http://` or `https://` URL stops the install with a
 message. Other values are not checked this way.
 
 ## Environment variables
@@ -213,7 +213,7 @@ metadata:
   namespace: collectorctrl-operator
 spec:
   exporter:
-    endpoint: http://otel-agent.observability:4318   # OTLP endpoint; ^(https?|grpc)://
+    endpoint: http://otel-agent.observability:4318   # OTLP endpoint; http:// or https://, also for grpc
     protocol: http/protobuf                           # http/protobuf (default) or grpc
   propagators: [tracecontext, baggage]                # OTEL_PROPAGATORS
   sampler:                                            # OTEL_TRACES_SAMPLER / _ARG
@@ -227,13 +227,13 @@ spec:
   java:
     image: ""                                         # OpenTelemetry Java agent image with /javaagent.jar; empty = pinned upstream image
     extraOptions: ""                                  # JVM flags appended after -javaagent
-    resources: {}                                     # init container resources (default 10m/32Mi requests, 200m/128Mi limits)
+    resources: {}                                     # init container resources if the application container sets none (default: none)
   registry:
-    readImageConfig: false                            # read image ENV from the registry to keep baked-in JAVA_TOOL_OPTIONS
+    readImageConfig: false                            # read image ENV from the registry to keep baked-in JAVA_TOOL_OPTIONS; unreadable images are skipped
     credentialsSecret: ""                             # kubernetes.io/dockerconfigjson Secret in this namespace
   canary:
     maxRestarts: 3                                    # restarts before a canary revision is reverted
-    autoRevert: true                                  # delete the failing canary pod so its replacement starts clean
+    autoRevert: true                                  # evict the failing canary pod so its replacement starts clean
 status:                                               # written by the operator
   podsInstrumented: 3
   workloads:
@@ -241,7 +241,7 @@ status:                                               # written by the operator
     - {namespace: shop, kind: Deployment, name: legacy, revision: 5c1a2, mode: canary, state: reverted, pods: 0,
        reason: "canary pod legacy-5c1a2-x restarted 3 times with the agent"}
   conditions:
-    - {type: Ready, status: "True", reason: Active}
+    - {type: Ready, status: "True", reason: Active}  # "False" with PodsFailing or PodsNotCreated
 ```
 
 `kubectl get instrumentations -A` (short name `inst`) shows the endpoint and the number of instrumented pods.

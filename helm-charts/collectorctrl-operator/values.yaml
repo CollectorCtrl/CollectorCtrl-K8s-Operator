@@ -156,7 +156,8 @@ instrumentation:
   # Create the "default" Instrumentation profile in the release namespace.
   defaultProfile:
     create: false
-    # OTLP endpoint the agents send to, e.g. http://otel-agent.observability:4318
+    # OTLP endpoint the agents send to, e.g. http://otel-agent.observability:4318.
+    # Always http:// or https://, also with exporterProtocol grpc.
     exporterEndpoint: ""
     exporterProtocol: http/protobuf
     propagators: [tracecontext, baggage]
@@ -166,7 +167,8 @@ instrumentation:
     javaImage: ""
     # Read image configuration from the registry so JVM flags baked into the
     # image (Dockerfile ENV JAVA_TOOL_OPTIONS) are kept. Needs registry access
-    # from the operator pod; private images need registryCredentialsSecret.
+    # from the operator pod; private images need registryCredentialsSecret. A pod
+    # whose image cannot be read in time is not instrumented.
     readImageConfig: false
     registryCredentialsSecret: ""
     canary:

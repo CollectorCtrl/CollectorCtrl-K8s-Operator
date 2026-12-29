@@ -7,6 +7,8 @@
 package hack
 
 import (
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -59,6 +61,8 @@ func TestChartRefusesUnsafeInstrumentationValues(t *testing.T) {
 		"not a boolean":           {"instrumentation.enabled=yes", "want boolean"},
 		"timeout too long":        {"instrumentation.webhook.timeoutSeconds=60", "timeoutSeconds"},
 		"endpoint without scheme": {profile + "instrumentation.defaultProfile.exporterEndpoint=otel:4318", "exporterEndpoint"},
+		// The Java agent does not start with it, and the CRD refuses it.
+		"grpc endpoint": {profile + "instrumentation.defaultProfile.exporterEndpoint=grpc://otel:4317", "exporterEndpoint"},
 		"valid profile": {profile + "instrumentation.defaultProfile.exporterEndpoint=http://otel:4318," +
 			"instrumentation.defaultProfile.sampler.type=parentbased_traceidratio,instrumentation.defaultProfile.sampler.argument=0.25", ""},
 	} {
@@ -74,6 +78,95 @@ func TestChartRefusesUnsafeInstrumentationValues(t *testing.T) {
 				t.Fatalf("want an error with %q, got err=%v: %.400s", tc.want, err, out)
 			}
 		})
+	}
+}
+
+// A sampler argument of 0 means "no traces"; without it the SDK samples all.
+func TestDefaultProfileSamplerArgument(t *testing.T) {
+	for set, want := range map[string]string{"argument=0": `argument: "0"`, "argument=0.25": `argument: "0.25"`, "argument=": "", "type=always_on": ""} {
+		out, err := helmTemplate(t, "instrumentation.enabled=true,instrumentation.defaultProfile.create=true,"+
+			"instrumentation.defaultProfile.exporterEndpoint=http://otel:4318,"+
+			"instrumentation.defaultProfile.sampler.type=parentbased_traceidratio,instrumentation.defaultProfile.sampler."+set)
+		if err != nil {
+			t.Fatalf("%s: %s", set, out)
+		}
+		if got := regexp.MustCompile(`argument: .*`).FindString(out); got != want {
+			t.Errorf("%s renders %q, want %q", set, got, want)
+		}
+	}
+}
+
+// clusterPermissions lists what the ClusterRoles in a manifest grant.
+func clusterPermissions(t *testing.T, manifest string) map[string]bool {
+	t.Helper()
+	granted := map[string]bool{}
+	for dec := yaml.NewDecoder(strings.NewReader(manifest)); ; {
+		var role struct {
+			Kind  string
+			Rules []struct {
+				APIGroups     []string `yaml:"apiGroups"`
+				Resources     []string
+				ResourceNames []string `yaml:"resourceNames"`
+				Verbs         []string
+			}
+		}
+		if err := dec.Decode(&role); errors.Is(err, io.EOF) {
+			return granted
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if role.Kind != "ClusterRole" {
+			continue
+		}
+		for _, r := range role.Rules {
+			for _, group := range r.APIGroups {
+				for _, resource := range r.Resources {
+					for _, verb := range r.Verbs {
+						granted[strings.TrimSpace(verb+" "+group+"/"+resource+" "+strings.Join(r.ResourceNames, ","))] = true
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestRawManifestsGrantWhatTheChartGrants(t *testing.T) {
+	raw := clusterPermissions(t, read(t, "../deploy/rbac.yaml")+"\n---\n"+read(t, "../deploy/webhook.yaml"))
+	// Without it a reverted canary that is Ready is never removed.
+	if !raw["create /pods/eviction"] {
+		t.Error("deploy/webhook.yaml does not grant create on pods/eviction")
+	}
+	rendered, err := helmTemplate(t, "instrumentation.enabled=true,fullnameOverride=collectorctrl-operator")
+	if err != nil {
+		t.Fatal(rendered)
+	}
+	want := clusterPermissions(t, rendered)
+	if len(want) == 0 {
+		t.Fatal("the chart renders no ClusterRole")
+	}
+	for p := range want {
+		if !raw[p] {
+			t.Errorf("deploy/ lacks a permission of the chart: %s", p)
+		}
+	}
+}
+
+// The operator logs a revert again on every pass until it sees the deletion.
+func TestE2ECountsRevertedPodsOnce(t *testing.T) {
+	def := regexp.MustCompile(`(?m)^reverted_pods\(\).*$`).FindString(read(t, "e2e-kind.sh"))
+	if def == "" {
+		t.Fatal("e2e-kind.sh has no reverted_pods function")
+	}
+	line := func(pod string) string {
+		return "2026-12-29T18:00:00Z\tINFO\tinstrumentation\tcanary reverted\t" +
+			`{"controller": "instrumentation", "workload": "Deployment/flaky", "namespace": "shop", "pod": "` + pod +
+			`", "reason": "canary pod ` + pod + `: agent init container is crash-looping", "deletePod": true}` + "\n"
+	}
+	cmd := exec.Command("bash", "-c", def+"\nreverted_pods")
+	cmd.Stdin = strings.NewReader(line("flaky-1-a") + "INFO\tstarting manager\n" + line("flaky-1-a") + line("flaky-1-b"))
+	out, err := cmd.Output()
+	if err != nil || string(out) != "flaky-1-a\nflaky-1-b\n" {
+		t.Errorf("reverted_pods printed %q, %v", out, err)
 	}
 }
 
@@ -109,9 +202,9 @@ func TestDocumentation(t *testing.T) {
 		}
 	}
 	for path, wants := range map[string][]string{
-		"../SECURITY.md":                  {"| 0.9.x | Yes |", "**Deletes** a failing canary pod", "their names and values are sent", "Image registries, only when"},
-		"../docs/auto-instrumentation.md": {"## Turn it off", "## What can still stop a pod"},
-		"../docs/installation.md":         {"## Sizing", "instrumentations.collectorctrl.io"},
+		"../SECURITY.md":                  {"| 0.9.x | Yes |", "**Evicts** a failing canary pod", "`create` on `pods/eviction`", "their names and values are sent", "Image registries, only when"},
+		"../docs/auto-instrumentation.md": {"## Turn it off", "## What can still stop a pod", "`pods/eviction`"},
+		"../docs/installation.md":         {"## Sizing", "instrumentations.collectorctrl.io", "**the operator may be down**"},
 	} {
 		text := read(t, path)
 		for _, want := range wants {

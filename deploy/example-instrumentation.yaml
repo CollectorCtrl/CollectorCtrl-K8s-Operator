@@ -11,6 +11,7 @@ metadata:
 spec:
   exporter:
     # Your collector's OTLP endpoint (an agent DaemonSet or a gateway Service).
+    # Always http:// or https://, also with protocol grpc.
     endpoint: http://otel-agent.observability:4318
     protocol: http/protobuf
   propagators: [tracecontext, baggage]
@@ -29,9 +30,10 @@ spec:
     image: ""
   registry:
     # Read the image configuration from the registry so JVM flags baked into
-    # the image (Dockerfile ENV JAVA_TOOL_OPTIONS) are kept. Private images:
-    # name a kubernetes.io/dockerconfigjson Secret in this namespace and grant
-    # the operator get on it (Helm: instrumentation.registryCredentialSecrets).
+    # the image (Dockerfile ENV JAVA_TOOL_OPTIONS) are kept. A pod whose image
+    # cannot be read is not instrumented. Private images: name a
+    # kubernetes.io/dockerconfigjson Secret in this namespace and grant the
+    # operator get on it (Helm: instrumentation.registryCredentialSecrets).
     readImageConfig: false
     # credentialsSecret: registry-pull
   canary:

@@ -9,7 +9,7 @@ inferred. For installation and settings see [installation.md](installation.md) a
 1. **Observe, never control collectors.** The operator writes nothing to collector workloads or ConfigMaps;
    deployment stays with the customer's Helm charts, vendor operators and CI/CD. The one thing it changes, when
    enabled and asked per workload, is new application pods: it adds the OpenTelemetry Java agent through an
-   admission webhook that fails open, and deletes a canary pod that fails with it
+   admission webhook that fails open, and removes a canary pod that fails with it
    ([auto-instrumentation.md](auto-instrumentation.md)).
 2. **Opt in.** Configuration is read only from collectors that opt in (label or `CollectorMonitor`). Everything else
    contributes metadata and image names only.
@@ -137,7 +137,7 @@ Both messages are OpAMP custom messages with capability `collectorctrl`. Fields 
 | `stack`, `stack_source` | Group name and where it came from |
 | `role`, `role_source`, `role_reasons[]` | Inferred (or annotated) role and the evidence |
 | `receivers[]`, `processors[]`, `exporters[]` | Component IDs used in pipelines (connectors excluded) |
-| `exports[]` | `exporter`, `endpoint`, `target` (`workload`, `service`, `external`, `local`, `unresolved`), plus `namespace`, `kind`, `name`, `service` when resolved |
+| `exports[]` | `exporter`, `endpoint` (scheme, host and port only), `target` (`workload`, `service`, `external`, `local`, `unresolved`), plus `namespace`, `kind`, `name`, `service` when resolved |
 | `config_error` | Why the config could not be analysed, if it could not |
 
 The server treats a snapshot as current only if both its source time and its receipt time fall within
@@ -168,7 +168,7 @@ A workload is listed when a container image's **repository path** (never its tag
 | `workloads[]` | `namespace`, `kind`, `name`, `uid`, `stack`, `stack_source`, `pod` (running pod inspected, if any), `verdict`, `containers[]`, `instrumentation` (0.9, optional) |
 | `instrumentation` | CollectorCtrl's own Java auto-instrumentation for the workload: `requested` (`all`, `canary`), `profile`, `state` (`pending`, `canary`, `rolled-out`, `reverted`, `skipped`), `pods` carrying the agent, `reason` (skip or revert) |
 | `containers[]` | `name`, `image`, `language`, `language_source`, `agents[]`, `requests[]`, `selected_by[]`, `launcher[]`, `vendor_env[]`, `otel_env[]` (0.9), `verdict`, `findings[]`, `reasons[]` (finding messages, for older readers) |
-| `otel_env[]` | Every `OTEL_*` variable of the container: `name`, `value` (absent when unresolved or redacted), `source` (as launcher sources), `resolved`, `in_pod` (added by a webhook), `redacted` (name contains HEADERS, TOKEN, KEY, SECRET, PASSWORD, CREDENTIAL or AUTH). Values are capped at 1,024 characters |
+| `otel_env[]` | Every `OTEL_*` variable of the container: `name`, `value` (absent when unresolved or redacted), `source` (as launcher sources), `resolved`, `in_pod` (added by a webhook), `redacted` (name contains HEADERS, TOKEN, KEY, SECRET, PASSWORD, CREDENTIAL or AUTH). Endpoint values hold scheme, host and port only. Values are capped at 1,024 characters |
 | `findings[]` | `code` (stable, see below), `severity` (`blocker`, `warning`, `info`), `subject`, `message` |
 | `agents[]` | `vendor`, `language`, `mechanism`, `evidence`, `injected` (only in the running pod) |
 | `launcher[]` | `name`, `source` (`literal`, `configmap`, `secret`, `field`, `resource`, `envfrom-configmap`, `envfrom-secret`), `resolved`, `entries[]` (agent-loading parts only), `other_flags` (count), `in_pod` |
@@ -358,11 +358,13 @@ flowchart LR
   injector list, so the webhook and the readiness report can never disagree about what counts as an agent.
 - **Image configuration** (`internal/registry`): OCI distribution API, anonymous or `dockerconfigjson` credentials,
   bearer token challenge, `linux/amd64` platform of an index, config blob `Env` only. Results and failures are cached
-  (tags 10 min, digests 24 h, failures 1 min) so a slow registry costs one admission, not every one.
+  (tags 10 min, digests 24 h, failures 1 min). A read continues in the background when an admission cannot wait for it;
+  that pod is skipped and the next one finds the result.
 - **Controller** (`operator/controllers/instrumentation_controller.go`): groups instrumented pods by profile,
   workload and revision (pod template hash or controller revision), counts them, and reverts a canary revision whose
-  pod restarted `canary.maxRestarts` times or is in `CrashLoopBackOff`. The revert is recorded in status (the
-  webhook reads it) and, with `autoRevert`, the pod is deleted so its replacement starts clean. The record stays
+  pod fails because of the agent ([rules](auto-instrumentation.md#canary-and-revert)). The revert is recorded in status
+  (the webhook reads it) and, with `autoRevert`, the pod is evicted so its replacement starts clean. Failing pods of a
+  full rollout are not reverted; they make the profile `Ready=False`. The record stays
   while any pod of that revision still asks for the agent and is dropped with the revision.
 - **Readiness** adds the `instrumentation` state per workload and treats the operator's webhook as an
   OpenTelemetry-family injector in request mode, so an injected agent is *instrumented*, never a conflict.

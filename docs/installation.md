@@ -168,18 +168,30 @@ helm upgrade collectorctrl-operator $CHART --version $VERSION \
 keeps the old 256 MiB memory limit. With an older Helm, or with GitOps, pass your complete values file instead
 (`-f values.yaml`).
 
-A failed upgrade changes nothing: the running release stays as it is. Go back with
-`helm rollback collectorctrl-operator -n collectorctrl-operator`; credentials stay on their volume.
+An upgrade that stops with a message about the chart or its values changes nothing: the running release stays as it is.
+After any other error, or when the new pod does not start (add `--wait` to be told), **the operator may be down**: it
+runs as a single pod that is stopped before the new one starts, so a refused or failing new pod leaves none. Your
+applications and collectors keep running, but nothing is reported, new pods start without the agent and failing
+canaries are not reverted. Look at `kubectl -n collectorctrl-operator get pods,events`, then go back with
+`helm rollback collectorctrl-operator -n collectorctrl-operator`. Credentials stay on their volume.
 
 ### From 0.9.0
 
 - The default memory limit is 1 GiB instead of 256 MiB and the request 256 MiB instead of 128 MiB ([sizing](#sizing)).
-  Check that a `ResourceQuota` on the operator's namespace leaves room. Values you set yourself are kept.
+  Check that a `ResourceQuota` on the operator's namespace leaves room, otherwise the old pod stops and the new one is
+  refused. Values you set yourself are kept.
 - The chart refuses `instrumentation.enabled=true` with `rbac.clusterScoped=false`. If you run that combination, it
   instruments every namespace except the operator's own, without a canary limit or revert. Set one of the two before
   upgrading.
-- The chart checks the `instrumentation` values: a misspelled key or a value the cluster would reject now stops the
-  upgrade with a message, where it was ignored or failed later before.
+- The chart checks the `instrumentation` values: a misspelled key or a wrong type now stops the upgrade with a
+  message, where it was ignored or failed later before.
+- Exporter endpoints must start with `http://` or `https://`, also with protocol `grpc`; the Java agent does not start
+  with `grpc://`. The chart and the CRD refuse such an endpoint, and pods that use a stored profile with one are skipped
+  (`profile_invalid`). Correct your profiles first.
+- With `registry.readImageConfig: true`, a pod whose image cannot be read, or whose image is private and sets
+  `JAVA_TOOL_OPTIONS`, is now skipped instead of losing flags or exposing them ([Image ENV](auto-instrumentation.md#image-env)).
+- Canary pods are evicted instead of deleted, which needs `create` on `pods/eviction`. The chart grants it; with raw
+  manifests, apply `deploy/webhook.yaml` again.
 
 ### From 0.8
 

@@ -28,9 +28,9 @@ The operator has two modes. The default install **observes only**. Java auto-ins
 
 | | Observe only (default) | With `instrumentation.enabled=true`, in addition |
 | --- | --- | --- |
-| **Changes in the cluster** | `status` of its own `CollectorMonitor` resources. Nothing else | Adds the OpenTelemetry Java agent to **new** pods labelled `collectorctrl.io/instrument-java`. **Deletes** a failing canary pod (`canary.autoRevert`, on by default). Writes the `status` of `Instrumentation` profiles and the CA bundle in its own `MutatingWebhookConfiguration` |
-| **Never changes** | Collector workloads, application workloads, pods, ConfigMaps, Secrets | Deployments, StatefulSets, DaemonSets, ConfigMaps, Secrets, running pods (other than deleting a failing canary) |
-| **Kubernetes permissions** | `get/list/watch` on Deployments, DaemonSets, StatefulSets, ReplicaSets, Pods, ConfigMaps, Services and `CollectorMonitor`s in all namespaces; `get` on the `kube-system` namespace; with readiness, `list` on namespaces and mutating webhook configurations | `get/list/watch` on `Instrumentation` profiles and `update/patch` on their status; `get/list` on namespaces; `delete` on pods; `list` on all and `get/update/patch` on its own mutating webhook configuration |
+| **Changes in the cluster** | `status` of its own `CollectorMonitor` resources. Nothing else | Adds the OpenTelemetry Java agent to **new** pods labelled `collectorctrl.io/instrument-java`. **Evicts** a failing canary pod, or **deletes** it when it is not Ready and eviction fails (`canary.autoRevert`, on by default). Writes the `status` of `Instrumentation` profiles and the CA bundle in its own `MutatingWebhookConfiguration` |
+| **Never changes** | Collector workloads, application workloads, pods, ConfigMaps, Secrets | Deployments, StatefulSets, DaemonSets, ConfigMaps, Secrets, running pods (other than removing a failing canary) |
+| **Kubernetes permissions** | `get/list/watch` on Deployments, DaemonSets, StatefulSets, ReplicaSets, Pods, ConfigMaps, Services and `CollectorMonitor`s in all namespaces; `get` on the `kube-system` namespace; with readiness, `list` on namespaces and mutating webhook configurations | `get/list/watch` on `Instrumentation` profiles and `update/patch` on their status; `get/list` on namespaces; `delete` on pods and `create` on `pods/eviction`; `list` on all and `get/update/patch` on its own mutating webhook configuration |
 | **Secrets** | None through the API, unless you name them in `rbac.authSecretNames`. The enrollment token reaches the pod as an environment variable | `get` on the registry credential Secrets you name in `instrumentation.registryCredentialSecrets`, in any namespace. None by default |
 | **Inbound network** | Metrics on `:8080` and health on `:8081`, without authentication | The admission webhook on `:9443` (TLS) |
 | **Outbound network** | Kubernetes API and the CollectorCtrl server | Image registries, only when a profile sets `registry.readImageConfig: true` |
@@ -38,7 +38,8 @@ The operator has two modes. The default install **observes only**. Java auto-ins
 ### What is sent to CollectorCtrl
 
 - **Observed collectors** (labelled `collectorctrl.io/observe: "true"` or selected by a `CollectorMonitor`): pod
-  health, a hash of the configuration and facts derived from it (component names, role, exporter endpoints). The
+  health, a hash of the configuration and facts derived from it (component names, role, exporter endpoints; from
+  0.9.1 only their scheme, host and port). The
   collector YAML itself is sent only with `collectorctrl.io/report-config: "true"` (or `reportConfig: true`).
 - **Collectors that have not opted in:** workload metadata and image names.
 - **Application workloads (readiness report, on by default)** in every namespace except the excluded ones: container
@@ -48,7 +49,8 @@ The operator has two modes. The default install **observes only**. Java auto-ins
 - **`OTEL_*` variables are the exception: their names and values are sent** (up to 1,024 characters each), whether
   they are literals or come from a ConfigMap. The value is withheld when the variable *name* contains `HEADERS`,
   `TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `CREDENTIAL` or `AUTH`. Do not put a credential into any other `OTEL_*`
-  variable, for example into the URL of `OTEL_EXPORTER_OTLP_ENDPOINT` or into `OTEL_RESOURCE_ATTRIBUTES`.
+  variable, for example into `OTEL_RESOURCE_ATTRIBUTES`. From 0.9.1, variables with `ENDPOINT` in their name are sent
+  as scheme, host and port only, and `user:password@` is removed from URLs in the others.
 - **Values from Secrets are never read** for any of these reports.
 
 Turn the readiness report off with `readiness.enabled=false`.
@@ -65,18 +67,22 @@ Turn the readiness report off with `readiness.enabled=false`.
   your policy asks for it. The operator does not verify a signature on the agent image.
 - **The webhook does not authenticate its caller.** Any client that can reach the Service can send it a made-up pod
   and read the answer. The answer holds the submitted pod, the settings of the profile it names and the decision
-  with its reason, which can name an agent jar found in the launcher variables. From 0.9.1, a `JAVA_TOOL_OPTIONS`
-  value found in a ConfigMap is never copied into the answer: the pod gets a reference that the kubelet resolves
-  (0.9.0 returned the value, so upgrade). With `registry.readImageConfig: true`, `JAVA_TOOL_OPTIONS` from the image
-  configuration is returned as a value. Limit access to port 9443 with a NetworkPolicy where your network plugin can
+  with its reason. From 0.9.1 it never holds a value the operator looked up in a ConfigMap: the pod gets a reference
+  that the kubelet resolves (0.9.0 returned the value, so upgrade). What the decision still tells is whether a
+  ConfigMap or key exists, whether its value loads an APM agent, and whether it sets `OTEL_*` variables. With
+  `registry.readImageConfig: true`, `JAVA_TOOL_OPTIONS` from an image that anyone can read is returned as a value;
+  from an image that needs credentials it is not, and the pod is skipped. Limit access to port 9443 with a NetworkPolicy where your network plugin can
   still let the API server through; the chart does not ship one.
 - **Registry access.** With `registry.readImageConfig: true` the operator fetches the image configuration over HTTPS
   from the registry named in the pod's image, so a pod author chooses the host. Credentials are sent only for the
   registry they are configured for.
-- **What a compromised operator could do.** Kubernetes cannot limit `delete` on pods to canaries, nor `update` on the
-  webhook configuration to the CA bundle. An attacker with the operator's service account token could delete pods in
+- **What a compromised operator could do.** Kubernetes cannot limit `delete` and eviction of pods to canaries, nor `update` on the
+  webhook configuration to the CA bundle. An attacker with the operator's service account token could delete or evict pods in
   any namespace and point its webhook at another address. Protect the operator namespace like other cluster-wide
-  controllers. Without the feature, neither permission is granted.
+  controllers. Without the feature, none of these permissions is granted.
+- **The added init container** copies one file. It runs with the application's user, or 65532 when the pod must not
+  run as root and names no user, and gets none of the application's other rights: no privileges, no capabilities, a
+  read-only root filesystem.
 - **Failure behaviour.** An operator that is down does not stop pods from starting (`failurePolicy: Ignore`). Other
   causes remain, such as an agent image that cannot be pulled:
   [what can still stop a pod](docs/auto-instrumentation.md#what-can-still-stop-a-pod).

@@ -66,9 +66,10 @@ webhooks:
             - kube-node-lease
 ---
 # Extra permissions for auto-instrumentation: profiles and their status,
-# namespace labels, deleting a failing canary pod (autoRevert), and this one
-# webhook configuration (CA bundle). Add secrets/get with resourceNames for a
-# registry credentials Secret if a profile names one.
+# namespace labels, evicting a failing canary pod (autoRevert), and this one
+# webhook configuration (CA bundle). Delete is for a canary pod that is not
+# Ready and whose disruption budget refuses eviction. Add secrets/get with
+# resourceNames for a registry credentials Secret if a profile names one.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -89,6 +90,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["delete"]
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
   - apiGroups: ["admissionregistration.k8s.io"]
     resources: ["mutatingwebhookconfigurations"]
     verbs: ["list"]

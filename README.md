@@ -239,7 +239,8 @@ spec:
 - **OpenTelemetry only, never twice.** The webhook runs the readiness analysis on every pod it sees and leaves the
   pod alone, with a stated reason, when any vendor's agent is loaded or another injector webhook selects it.
 - **Your JVM flags stay.** `JAVA_TOOL_OPTIONS` from the pod spec or a ConfigMap is extended, not replaced. Allow the
-  registry read (`registry.readImageConfig: true`) and flags baked into the image are kept too.
+  registry read (`registry.readImageConfig: true`) and flags baked into a public image are kept too; where flags would
+  be lost, the pod is left alone.
 - **Canary and revert.** One pod per workload revision first. If it crash-loops, the revision is reverted, the pod
   replaced by one without the agent, and the reason recorded. Nothing running is ever modified in place.
 - **Designed not to block pods.** The webhook is `failurePolicy: Ignore` with a 5 s timeout and always answers
@@ -338,9 +339,9 @@ has created their workloads.
 - **Readiness without secrets.** The readiness report adds `list` on namespaces and mutating webhook
   configurations. It never reads Secrets or contacts registries, and sends launcher variables reduced to agent
   paths and module names. `OTEL_*` variables are sent with their values, except those whose name suggests a
-  credential. Turn it off with `readiness.enabled=false`.
+  credential; endpoints are reduced to scheme, host and port. Turn it off with `readiness.enabled=false`.
 - **Auto-instrumentation is opt-in and bounded.** Off by default. When on, the operator gains `instrumentations`
-  and their status, `get` on namespaces, `delete` on pods (auto revert only), and `get`/`update` on its own webhook
+  and their status, `get` on namespaces, `delete` and eviction of pods (auto revert only), and `get`/`update` on its own webhook
   configuration; registry credentials only for Secrets you name. It mutates new pods that carry the opt-in label,
   never anything running.
 - **Outbound only, verified TLS.** `wss://` only, certificate verification cannot be disabled, and the endpoint is
