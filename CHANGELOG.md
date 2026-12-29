@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.9.1] - Unreleased
+## [0.9.1] - 2026-12-29
 
 Safety release for Java auto-instrumentation. Read "From 0.9.0" in `docs/installation.md` before upgrading.
 
@@ -221,5 +221,6 @@ Safety release for Java auto-instrumentation. Read "From 0.9.0" in `docs/install
 - First observation release: `CollectorMonitor` resources, mounted ConfigMap discovery, pod readiness reporting
   over `k8s_observation_v1`, enrollment-token authentication with persisted per-agent credentials.
 
-[Unreleased]: https://github.com/CollectorCtrl/CollectorCtrl-K8s-Operator/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/CollectorCtrl/CollectorCtrl-K8s-Operator/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/CollectorCtrl/CollectorCtrl-K8s-Operator/compare/v0.9.0...v0.9.1
 [0.7.0]: https://github.com/CollectorCtrl/CollectorCtrl-K8s-Operator/releases/tag/v0.7.0
