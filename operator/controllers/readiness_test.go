@@ -211,21 +211,35 @@ type rolloutPod struct {
 	agent   bool
 	skipped string // reason recorded by the webhook
 	env     []corev1.EnvVar
+	old     bool // belongs to the previous revision
 }
 
 func rolloutReport(t *testing.T, label string, pods ...rolloutPod) opamp.ReadinessWorkload {
 	t.Helper()
+	return rolloutReportWithEnv(t, label, nil, pods...)
+}
+
+// rolloutReportWithEnv also sets variables in the current pod template.
+func rolloutReportWithEnv(t *testing.T, label string, env []corev1.EnvVar, pods ...rolloutPod) opamp.ReadinessWorkload {
+	t.Helper()
 	ctrl := true
-	d := appDeployment("shop", "svc", corev1.Container{Name: "app", Image: "acme/svc:1", Command: []string{"java", "-jar", "app.jar"}})
+	d := appDeployment("shop", "svc", corev1.Container{Name: "app", Image: "acme/svc:1", Command: []string{"java", "-jar", "app.jar"}, Env: env})
 	if label != "" {
 		d.Spec.Template.Labels[v1.LabelInstrumentJava] = label
 	}
-	objects := []client.Object{d, &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "svc-1", Namespace: "shop", UID: "rs",
-		OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "svc", UID: d.UID, Controller: &ctrl}}}}}
+	objects := []client.Object{d}
+	for _, hash := range []string{"1", "0"} {
+		objects = append(objects, &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "svc-" + hash, Namespace: "shop", UID: types.UID("rs-" + hash),
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "svc", UID: d.UID, Controller: &ctrl}}}})
+	}
 	for _, s := range pods {
+		hash := "1"
+		if s.old {
+			hash = "0"
+		}
 		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: s.name, Namespace: "shop", CreationTimestamp: metav1.NewTime(time.Now().Add(-s.age)),
-			Labels: map[string]string{"app": "svc"}, Annotations: map[string]string{},
-			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "svc-1", UID: "rs", Controller: &ctrl}}},
+			Labels: map[string]string{"app": "svc", "pod-template-hash": hash}, Annotations: map[string]string{},
+			OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "svc-" + hash, UID: types.UID("rs-" + hash), Controller: &ctrl}}},
 			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Env: s.env}}}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
 		if s.asked != "" {
 			p.Labels[v1.LabelInstrumentJava] = s.asked
@@ -280,7 +294,8 @@ func TestCanaryIsDescribedByItsOwnPod(t *testing.T) {
 	}
 }
 
-// LIVE-4, SERV-3: the server reads rolled-out as "all pods carry the agent".
+// LIVE-4, SERV-3: the server reads rolled-out as "all pods carry the agent". The
+// verdict stays instrumented, or the server hides the workload's route.
 func TestRolledOutOnlyWhenAllPodsCarryTheAgent(t *testing.T) {
 	agent := rolloutPod{name: "svc-a", age: time.Hour, asked: "true", agent: true}
 	missed := rolloutPod{name: "svc-b", age: time.Minute, asked: "true"}
@@ -288,7 +303,7 @@ func TestRolledOutOnlyWhenAllPodsCarryTheAgent(t *testing.T) {
 	if st := w.Instrumentation; st.State != "pending" || st.Pods != 1 || st.RunningPods != 2 || !strings.Contains(st.Reason, "1 of 2") {
 		t.Errorf("missed pod: %+v", st)
 	}
-	if f := findingOf(w, readiness.CodePartialCoverage); w.Verdict != readiness.VerdictReview || f == nil || f.Severity != readiness.SeverityWarning {
+	if f := findingOf(w, readiness.CodePartialCoverage); w.Verdict != readiness.VerdictInstrumented || f == nil || f.Severity != readiness.SeverityWarning {
 		t.Errorf("missed pod: verdict %s finding %+v", w.Verdict, f)
 	}
 
@@ -326,5 +341,42 @@ func TestConflictInPodWithoutOurAgentStaysVisible(t *testing.T) {
 	w := rolloutReport(t, "canary", rolloutPod{name: "svc-a", age: time.Second, asked: "canary", agent: true}, rolloutPod{name: "svc-b", age: time.Hour, asked: "canary", env: both})
 	if w.Pod != "svc-b" || w.Verdict != readiness.VerdictConflict {
 		t.Errorf("pod %s verdict %s", w.Pod, w.Verdict)
+	}
+}
+
+// A workload that moves to another vendor never runs two agents in one pod,
+// although a pod of the old revision still carries ours.
+func TestSwitchToAnotherVendorIsNoConflict(t *testing.T) {
+	datadog := []corev1.EnvVar{{Name: "JAVA_TOOL_OPTIONS", Value: "-javaagent:/dd/dd-java-agent.jar"}}
+	old := rolloutPod{name: "svc-old", age: time.Hour, asked: "true", agent: true, old: true}
+	for name, tc := range map[string]struct {
+		label    string
+		template []corev1.EnvVar
+		skipped  string
+	}{
+		"label still set":     {"true", datadog, "agent_present: container app already loads a datadog java agent"},
+		"opted out":           {"", datadog, ""},
+		"injected by webhook": {"", nil, ""},
+	} {
+		w := rolloutReportWithEnv(t, tc.label, tc.template, old,
+			rolloutPod{name: "svc-new", age: time.Minute, asked: tc.label, env: datadog, skipped: tc.skipped})
+		if w.Pod != "svc-new" || w.Verdict != readiness.VerdictInstrumented || findingOf(w, readiness.CodeMultipleVendors) != nil {
+			t.Errorf("%s: pod %s verdict %s findings %+v", name, w.Pod, w.Verdict, w.Containers[0].Findings)
+		}
+		if st := w.Instrumentation; st.State != "skipped" || st.Pods != 1 || !strings.Contains(st.Reason, "1 of 2") {
+			t.Errorf("%s: state %+v", name, st)
+		}
+	}
+
+	// Two agents that really share a process are still reported.
+	w := rolloutReportWithEnv(t, "true", datadog, rolloutPod{name: "svc-a", age: time.Hour, asked: "true", agent: true},
+		rolloutPod{name: "svc-b", age: time.Minute, asked: "true", env: datadog})
+	if w.Pod != "svc-a" || w.Verdict != readiness.VerdictConflict {
+		t.Errorf("same revision: pod %s verdict %s", w.Pod, w.Verdict)
+	}
+	// An old pod with our agent is described while nothing else is loaded.
+	w = rolloutReport(t, "true", old, rolloutPod{name: "svc-new", age: time.Minute, asked: "true"})
+	if w.Pod != "svc-old" || w.Verdict != readiness.VerdictInstrumented {
+		t.Errorf("no other agent: pod %s verdict %s", w.Pod, w.Verdict)
 	}
 }

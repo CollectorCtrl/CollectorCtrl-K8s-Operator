@@ -221,19 +221,37 @@ func splitRunning(pods []corev1.Pod) (with, without []corev1.Pod) {
 }
 
 // analyseWorkload analyses the pod that describes the workload best and
-// returns it: the newest one, except that a pod with this operator's agent (a
-// canary, for example) comes before those without. A conflict in a pod without
-// it is never hidden by that.
+// returns it: the newest running one, except that a pod with this operator's
+// agent (a canary, for example) comes before those without. A pod of another
+// revision only does so while the newest pod and the template load no agent:
+// together with theirs, its agent would look like two agents in one process. A
+// conflict in a pod without our agent is never hidden.
 func analyseWorkload(in readiness.Input, pods []corev1.Pod) (*corev1.Pod, []readiness.Container) {
 	with, without := splitRunning(pods)
-	plain := newest(without)
-	in.Pod = plain
-	if len(with) == 0 {
-		return plain, readiness.Analyze(in)
-	}
-	in.Pod = newest(with)
+	current := newest(append(append([]corev1.Pod(nil), with...), without...))
+	in.Pod = current
 	containers := readiness.Analyze(in)
-	if plain != nil && !hasConflict(containers) {
+	if len(with) == 0 {
+		return current, containers
+	}
+	if current.Labels[v1.LabelInstrumented] == "" {
+		var same []corev1.Pod
+		for _, p := range with {
+			if instrument.OwnerOf(&p) == instrument.OwnerOf(current) {
+				same = append(same, p)
+			}
+		}
+		switch {
+		case len(same) > 0:
+			in.Pod = newest(same)
+		case hasAgent(containers):
+			return current, containers
+		default:
+			in.Pod = newest(with)
+		}
+		containers = readiness.Analyze(in)
+	}
+	if plain := newest(without); plain != nil && !hasConflict(containers) {
 		other := in
 		other.Pod = plain
 		if found := readiness.Analyze(other); hasConflict(found) {
@@ -241,6 +259,15 @@ func analyseWorkload(in readiness.Input, pods []corev1.Pod) (*corev1.Pod, []read
 		}
 	}
 	return in.Pod, containers
+}
+
+func hasAgent(containers []readiness.Container) bool {
+	for _, c := range containers {
+		if len(c.Agents) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func hasConflict(containers []readiness.Container) bool {
@@ -336,7 +363,8 @@ func skipReason(requested string, without []corev1.Pod) (code, text string) {
 }
 
 // notePartialCoverage says in the findings that the described pod is not the
-// whole workload. When every pod should have the agent, that needs a look.
+// whole workload. The verdict stays: servers show the telemetry route of
+// instrumented workloads only, and this one sends data already.
 func notePartialCoverage(containers []readiness.Container, st *opamp.InstrumentationState) {
 	if st == nil || st.Pods == 0 || st.Pods == st.RunningPods {
 		return
@@ -344,8 +372,7 @@ func notePartialCoverage(containers []readiness.Container, st *opamp.Instrumenta
 	f := readiness.Finding{Code: readiness.CodePartialCoverage, Severity: readiness.SeverityInfo,
 		Subject: fmt.Sprintf("%d/%d", st.Pods, st.RunningPods),
 		Message: fmt.Sprintf("%d of %d running pods carry the OpenTelemetry Java agent", st.Pods, st.RunningPods)}
-	incomplete := st.Requested == v1.InstrumentModeAll
-	if incomplete {
+	if st.Requested == v1.InstrumentModeAll {
 		f.Severity = readiness.SeverityWarning
 	}
 	for i := range containers {
@@ -354,12 +381,8 @@ func notePartialCoverage(containers []readiness.Container, st *opamp.Instrumenta
 		for _, a := range c.Agents {
 			loaded = loaded || (a.Injected && a.Language == readiness.LangJava && a.Vendor == "opentelemetry")
 		}
-		if !loaded {
-			continue
-		}
-		c.Findings, c.Reasons = append(c.Findings, f), append(c.Reasons, f.Message)
-		if incomplete {
-			c.Verdict = readiness.Worst(c.Verdict, readiness.VerdictReview)
+		if loaded {
+			c.Findings, c.Reasons = append(c.Findings, f), append(c.Reasons, f.Message)
 		}
 	}
 }

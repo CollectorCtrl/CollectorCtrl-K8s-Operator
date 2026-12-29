@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -146,6 +147,34 @@ func TestClusterReportIsSentOrFails(t *testing.T) {
 	sendTimeout = 10 * time.Millisecond
 	if err := (&Client{client: &queueClient{stuck: true}, connected: true}).ReportReadiness(rep); !errors.Is(err, ErrNotSent) {
 		t.Errorf("a report nobody took: %v", err)
+	}
+}
+
+// SERV-1: the client itself cleans what it sends. Limits of
+// k8s_instrumentation_readiness.go on the server.
+func TestReadinessIsCleanedBeforeSending(t *testing.T) {
+	r := readiness.Container{Name: "app", Language: "java", Verdict: "ready"}
+	for i := range 100 {
+		r.OTelEnv = append(r.OTelEnv, readiness.OTelVar{Name: fmt.Sprintf("OTEL_V%d", i), Value: "team=pay,\r\nenv=prod" + strings.Repeat("x", 3000), Source: "literal", Resolved: true})
+	}
+	capture := &captureClient{}
+	c := &Client{client: capture, connected: true}
+	if err := c.ReportReadiness(InstrumentationReadiness{Source: "kubernetes-api", ClusterID: "c",
+		Workloads: []ReadinessWorkload{{Namespace: "shop", Kind: "Deployment", Name: "app", Verdict: "ready", Containers: []readiness.Container{r}}}}); err != nil {
+		t.Fatal(err)
+	}
+	var got InstrumentationReadiness
+	if err := json.Unmarshal(capture.message.Data, &got); err != nil {
+		t.Fatal(err)
+	}
+	sent := got.Workloads[0].Containers[0].OTelEnv
+	if len(sent) == 0 || len(sent) > 64 {
+		t.Errorf("%d variables sent", len(sent))
+	}
+	for _, v := range sent {
+		if len(v.Value) > 2048 || strings.ContainsAny(v.Value, "\r\n") {
+			t.Fatalf("%s: the server rejects this value (%d bytes): %.40q", v.Name, len(v.Value), v.Value)
+		}
 	}
 }
 
