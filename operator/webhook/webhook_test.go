@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -332,6 +333,74 @@ func TestAdmissionResponseHoldsNoConfigMapValue(t *testing.T) {
 		if strings.Contains(string(raw), "S3cr3tPw") {
 			t.Errorf("%s: the response holds the ConfigMap value: %s", name, raw)
 		}
+	}
+}
+
+// SECU-1: nor may it differ with the value, or a made-up review can test
+// guesses: here thousands in the container name, compared as attribute keys.
+func TestAdmissionResponseDoesNotConfirmGuesses(t *testing.T) {
+	answer := func(value string) string {
+		h := injector(t, defaultProfile(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "shop"}, Data: map[string]string{"password": value}})
+		pod := optedInPod("true")
+		pod.Spec.Containers[0].Name = "x,guess-1=1,guess-2=1"
+		pod.Spec.Containers[0].Env = []corev1.EnvVar{
+			{Name: "X", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "db"}, Key: "password"}}},
+			{Name: "OTEL_RESOURCE_ATTRIBUTES", Value: "$(X)=1"},
+		}
+		resp := h.Handle(context.Background(), request(t, pod))
+		if got := reason(t, resp, pod); !strings.HasPrefix(got, "OpenTelemetry Java agent added") {
+			t.Fatalf("reason: %s", got)
+		}
+		// The order of the patch operations is random.
+		ops := make([]string, 0, len(resp.Patches))
+		for _, op := range resp.Patches {
+			ops = append(ops, op.Json())
+		}
+		sort.Strings(ops)
+		return strings.Join(ops, "\n")
+	}
+	if hit, miss := answer("guess-1"), answer("other"); hit != miss {
+		t.Errorf("the response tells the values apart:\n%s\n%s", hit, miss)
+	}
+}
+
+// SECU-1: flags of an image that only the profile's credentials can read stay
+// out of the answer.
+func TestPrivateImageFlagsStayOutOfTheResponse(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if u, p, _ := r.BasicAuth(); u != "robot" || p != "s3cret" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="acme"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if strings.Contains(r.URL.Path, "/manifests/") {
+			_, _ = w.Write([]byte(`{"config":{"digest":"sha256:cfg"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"config":{"Env":["JAVA_TOOL_OPTIONS=-Dkey=S3cr3tFlag"]}}`))
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "https://")
+	profile := defaultProfile()
+	profile.Spec.Registry = v1.RegistrySpec{ReadImageConfig: true, CredentialsSecret: "pull"}
+	h := injector(t, profile, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pull", Namespace: profile.Namespace}, Type: corev1.SecretTypeDockerConfigJson,
+		Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{"` + host + `":{"username":"robot","password":"s3cret"}}}`)}})
+	h.Registry = registry.NewReader()
+	h.Registry.HTTP = srv.Client()
+	pod := optedInPod("true")
+	pod.Spec.Containers[0].Image = host + "/acme/orders:1"
+	resp := h.Handle(context.Background(), request(t, pod))
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "S3cr3tFlag") {
+		t.Errorf("the response holds the image's flag: %s", raw)
+	}
+	// The reason also shows that the image was read: without the credentials
+	// the code is image_env_unreadable.
+	if got := reason(t, resp, pod); !strings.HasPrefix(got, instrument.CodeLauncherUnreadable) {
+		t.Errorf("reason: %s", got)
 	}
 }
 

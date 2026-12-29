@@ -436,10 +436,18 @@ func TestInitContainerSecurityContext(t *testing.T) {
 	if sc := inject(nil, &corev1.SecurityContext{RunAsUser: ptr(int64(1000650000)), RunAsGroup: ptr(int64(7)), RunAsNonRoot: ptr(true), SeccompProfile: profile}, nil, nil); *sc.RunAsUser != 1000650000 || *sc.RunAsGroup != 7 || !*sc.RunAsNonRoot || sc.SeccompProfile.Type != profile.Type {
 		t.Errorf("application's user not kept: %+v", sc)
 	}
-	for _, tc := range [][2]map[string]string{{{openShiftUIDRange: "1000650000/10000"}, nil}, {nil, {openShiftSCC: "restricted-v2"}}} {
-		if sc := inject(nil, &corev1.SecurityContext{RunAsNonRoot: ptr(true)}, tc[0], tc[1]); sc.RunAsUser != nil {
-			t.Errorf("OpenShift assigns the user, got %d", *sc.RunAsUser)
+	uidRange := map[string]string{openShiftUIDRange: "1000650000/10000"}
+	if sc := inject(nil, &corev1.SecurityContext{RunAsNonRoot: ptr(true)}, uidRange, nil); sc.RunAsUser != nil {
+		t.Errorf("OpenShift assigns the user, got %d", *sc.RunAsUser)
+	}
+	// This SCC has been applied and assigns no user; the image's own is root.
+	for _, ns := range []map[string]string{nil, uidRange} {
+		if sc := inject(nil, &corev1.SecurityContext{RunAsNonRoot: ptr(true)}, ns, map[string]string{openShiftSCC: "nonroot-v2"}); sc.RunAsUser == nil || *sc.RunAsUser != agentUser {
+			t.Errorf("SCC without a user: %+v", sc)
 		}
+	}
+	if sc := inject(nil, &corev1.SecurityContext{RunAsNonRoot: ptr(true), RunAsUser: ptr(int64(1000650000))}, uidRange, map[string]string{openShiftSCC: "restricted-v2"}); *sc.RunAsUser != 1000650000 {
+		t.Errorf("user assigned by OpenShift not kept: %d", *sc.RunAsUser)
 	}
 }
 

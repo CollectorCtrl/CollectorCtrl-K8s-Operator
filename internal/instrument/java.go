@@ -19,7 +19,9 @@
 // looked up in a ConfigMap or with registry credentials, and reasons never
 // quote or characterise one. What a decision still tells: whether a ConfigMap
 // or key that a pod must have exists, whether such a value loads an APM agent,
-// and which OTEL_* names it sets.
+// which OTEL_* names it sets, and whether its resource attributes name the
+// service. Values are only searched for these fixed texts, never for text of
+// the request, which would confirm guesses.
 package instrument
 
 import (
@@ -714,8 +716,10 @@ func initSecurityContext(pod *corev1.Pod, app *corev1.SecurityContext, nsAnnotat
 		}
 	}
 	// OpenShift assigns a user from the namespace's range and rejects others.
-	openShift := nsAnnotations[openShiftUIDRange] != "" || pod.Annotations[openShiftSCC] != ""
-	if user == nil && nonRoot != nil && *nonRoot && !openShift {
+	// It does so before it calls webhooks: a pod that has its SCC and still no
+	// user runs under one that assigns none, such as nonroot-v2.
+	assignsUser := nsAnnotations[openShiftUIDRange] != "" && pod.Annotations[openShiftSCC] == ""
+	if user == nil && nonRoot != nil && *nonRoot && !assignsUser {
 		id := agentUser
 		out.RunAsUser = &id
 	}
@@ -841,8 +845,10 @@ func mergeAttributes(c corev1.Container, env map[string]resolved, attrs string) 
 	}
 	before, own := carry(c, attributesEnv, attributesHelper, "")
 	if entry != nil && entry.ValueFrom == nil {
-		// Visible in the pod spec anyway, so repeated keys can be left out.
-		keys, _ := attributeKeys(env[attributesEnv])
+		// Repeated keys are left out as far as the pod spec itself shows them.
+		// Not from the expanded value: attrs has text of the request, so what
+		// is left out would confirm guesses of a looked-up value.
+		keys, _ := attributeKeys(resolved{text: entry.Value})
 		var kept []string
 		for _, pair := range strings.Split(attrs, ",") {
 			if k, _, _ := strings.Cut(pair, "="); !keys[k] {
