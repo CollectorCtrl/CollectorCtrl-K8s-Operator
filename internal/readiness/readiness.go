@@ -369,6 +369,8 @@ const (
 	CodeImageEnvNotChecked  = "image_env_not_checked"    // info
 	CodeNoRunningPod        = "no_running_pod"           // info
 	CodeInjectorsNotChecked = "injectors_not_checked"    // info
+	CodePartialCoverage     = "partial_coverage"         // info (canary) or warning; subject: "<pods with the agent>/<running pods>"
+	CodeEvidenceTruncated   = "evidence_truncated"       // info; some values were shortened or left out
 )
 
 // Finding is one fact behind a verdict.
@@ -396,11 +398,13 @@ func decide(res *Container, in Input, sawPod bool) {
 		add(CodeAgentLoaded, SeverityInfo, a.Vendor, vendorTitle(a.Vendor)+" "+langTitle(a.Language)+" agent ("+how+")")
 	}
 
-	// Vendors an injector would add at the next pod start.
+	// Vendors an injector would add at the next pod start. This operator's own
+	// webhook is left out: it skips a pod with any other agent or injector, and
+	// what it does here is already covered by its request.
 	pending := map[string]string{}
 	for _, name := range res.SelectedBy {
 		for _, inj := range in.Injectors {
-			if inj.Name != name {
+			if inj.Name != name || inj.Vendor == vendorCollectorCtrl {
 				continue
 			}
 			loaded := false

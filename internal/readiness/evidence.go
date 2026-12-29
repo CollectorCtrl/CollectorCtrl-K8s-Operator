@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/collectorctrl/collectorctrl/internal/otelconfig"
 )
 
 // envVal is one resolved environment variable.
@@ -655,7 +657,11 @@ const otelValueLimit = 1024
 // reported, their value never.
 var otelSecretHints = []string{"HEADERS", "TOKEN", "KEY", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH"}
 
-// otelEnv lists the OTEL_* variables of a container, sorted by name.
+// urlUserInfo matches user:password@ in any URL inside a value.
+var urlUserInfo = regexp.MustCompile(`://[^/\s@]*@`)
+
+// otelEnv lists the OTEL_* variables of a container, sorted by name. Exporter
+// endpoints are reduced to scheme, host and port.
 func otelEnv(e *evidence) []OTelVar {
 	var out []OTelVar
 	for name, v := range e.env {
@@ -670,9 +676,13 @@ func otelEnv(e *evidence) []OTelVar {
 			}
 		}
 		if v.resolved && !ov.Redacted {
-			ov.Value = v.value
+			ov.Value = urlUserInfo.ReplaceAllString(v.value, "://")
+			if strings.Contains(upper, "ENDPOINT") {
+				ov.Value = otelconfig.PublicEndpoint(strings.TrimSpace(v.value))
+				ov.Redacted = ov.Value == "" && v.value != ""
+			}
 			if len(ov.Value) > otelValueLimit {
-				ov.Value = ov.Value[:otelValueLimit] + "…"
+				ov.Value = strings.ToValidUTF8(ov.Value[:otelValueLimit], "") + "…"
 			}
 		}
 		out = append(out, ov)
