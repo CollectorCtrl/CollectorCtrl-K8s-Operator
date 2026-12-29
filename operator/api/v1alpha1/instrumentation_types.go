@@ -4,6 +4,10 @@
 package v1alpha1
 
 import (
+	"encoding/json"
+	"slices"
+	"strings"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -13,7 +17,8 @@ import (
 const (
 	// LabelInstrumentJava on a pod template opts a workload in. Values:
 	// "true" instruments every new pod, "canary" instruments one pod per
-	// ReplicaSet/StatefulSet/DaemonSet revision, anything else does nothing.
+	// ReplicaSet/StatefulSet/DaemonSet revision, anything else does nothing
+	// (exactly these: the webhook configuration selects on them).
 	LabelInstrumentJava = "collectorctrl.io/instrument-java"
 	// LabelInstrumented is set on pods the webhook changed (value: language).
 	LabelInstrumented = "collectorctrl.io/instrumented"
@@ -57,7 +62,8 @@ type InstrumentationSpec struct {
 	// +kubebuilder:validation:Required
 	Exporter ExporterSpec `json:"exporter"`
 
-	// Propagators sets OTEL_PROPAGATORS (default tracecontext,baggage).
+	// Propagators sets OTEL_PROPAGATORS (default tracecontext,baggage). Names
+	// the upstream agent does not know need an own java.image.
 	// +optional
 	Propagators []string `json:"propagators,omitempty"`
 
@@ -67,11 +73,17 @@ type InstrumentationSpec struct {
 
 	// ResourceAttributes are added to OTEL_RESOURCE_ATTRIBUTES after the
 	// Kubernetes attributes the webhook sets (namespace, pod, container).
+	// Attributes the application sets itself win. Values must not be empty or
+	// contain a comma.
 	// +optional
 	ResourceAttributes map[string]string `json:"resourceAttributes,omitempty"`
 
 	// Env are extra variables for the instrumented container (OTEL_* settings).
-	// A variable the container already defines is never overwritten.
+	// A variable the container already defines, directly or through an envFrom
+	// ConfigMap, is never overwritten. Literal values are not secret: they are
+	// readable on every instrumented pod and by anyone who can call the
+	// webhook. Take credentials from a Secret with valueFrom.secretKeyRef; it is
+	// resolved in the pod's namespace and left out when it does not exist there.
 	// +optional
 	Env []corev1.EnvVar `json:"env,omitempty"`
 
@@ -88,13 +100,51 @@ type InstrumentationSpec struct {
 	// Canary controls the one-pod-first rollout and its automatic revert.
 	// +optional
 	Canary CanarySpec `json:"canary,omitempty"`
+
+	// DecodeError names the fields of a stored object that could not be
+	// decoded, comma-separated. It is not part of the API.
+	DecodeError string `json:"-"`
+}
+
+// UnmarshalJSON decodes the spec field by field when it does not decode as a
+// whole. Older CRD versions accept values such as memory: "128 MB" that the
+// Go types reject, and a single object that fails to decode would fail the list
+// of all profiles and with it the operator's cache.
+func (in *InstrumentationSpec) UnmarshalJSON(raw []byte) error {
+	type plain InstrumentationSpec
+	var spec plain
+	if err := json.Unmarshal(raw, &spec); err == nil {
+		*in = InstrumentationSpec(spec)
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	spec = plain{}
+	var failed []string
+	for name, value := range fields {
+		one, err := json.Marshal(map[string]json.RawMessage{name: value})
+		if err != nil {
+			return err
+		}
+		if json.Unmarshal(one, &spec) != nil {
+			failed = append(failed, "spec."+name)
+		}
+	}
+	slices.Sort(failed)
+	spec.DecodeError = strings.Join(failed, ", ")
+	*in = InstrumentationSpec(spec)
+	return nil
 }
 
 // ExporterSpec is the OTLP exporter configuration.
 type ExporterSpec struct {
 	// Endpoint is the OTLP endpoint, e.g. http://otel-agent.observability:4318.
+	// Always http:// or https://, also with protocol grpc: the Java agent does
+	// not start with a grpc:// endpoint.
 	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:Pattern=`^(https?|grpc)://.*$`
+	// +kubebuilder:validation:Pattern=`^https?://[^\s/?#]+(/[^\s?#]*)?$`
 	Endpoint string `json:"endpoint"`
 	// Protocol is grpc or http/protobuf (default http/protobuf).
 	// +optional
@@ -104,10 +154,13 @@ type ExporterSpec struct {
 
 // SamplerSpec configures the SDK sampler.
 type SamplerSpec struct {
-	// Type is an OTEL_TRACES_SAMPLER value (parentbased_always_on, parentbased_traceidratio, ...).
+	// Type is an OTEL_TRACES_SAMPLER value (parentbased_always_on,
+	// parentbased_traceidratio, ...). Names the upstream agent does not know
+	// need an own java.image.
 	// +kubebuilder:validation:Required
 	Type string `json:"type"`
-	// Argument is OTEL_TRACES_SAMPLER_ARG, e.g. "0.25".
+	// Argument is OTEL_TRACES_SAMPLER_ARG, e.g. "0.25"; 0 to 1 for the ratio
+	// samplers.
 	// +optional
 	Argument string `json:"argument,omitempty"`
 }
@@ -119,7 +172,11 @@ type JavaSpec struct {
 	// supported. Default: the upstream autoinstrumentation-java image.
 	// +optional
 	Image string `json:"image,omitempty"`
-	// Resources for the init container that copies the agent.
+	// Resources (cpu, memory, ephemeral-storage) for the init container that
+	// copies the agent, used when the application container sets none. Otherwise
+	// the init container gets the application container's: they satisfy the
+	// namespace's LimitRange, cost nothing extra because init containers run
+	// before the application, and keep the pod's quality of service class.
 	// +optional
 	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
 	// ExtraOptions are JVM flags appended after the -javaagent flag, for agent
@@ -132,12 +189,15 @@ type JavaSpec struct {
 type RegistrySpec struct {
 	// ReadImageConfig allows the operator to fetch the image manifest and
 	// config from the registry (one small GET per image, cached) so a
-	// JAVA_TOOL_OPTIONS baked into the image is merged, not shadowed. Off by
-	// default: the operator then contacts no registry and says so on the pod.
+	// JAVA_TOOL_OPTIONS baked into the image is merged, not shadowed. A pod
+	// whose image cannot be read in time is not instrumented. Off by default:
+	// the operator then contacts no registry and says so on the pod.
 	// +optional
 	ReadImageConfig bool `json:"readImageConfig,omitempty"`
 	// CredentialsSecret names a kubernetes.io/dockerconfigjson Secret in the
-	// Instrumentation's namespace used to read private images. The operator
+	// Instrumentation's namespace used to read private images. A value found
+	// that way is not copied to the pod; the pod is skipped with a hint to set
+	// JAVA_TOOL_OPTIONS in the pod template. The operator
 	// needs get access to exactly this Secret (Helm value
 	// instrumentation.registryCredentialSecrets).
 	// +optional

@@ -29,15 +29,36 @@ spec:
               type: object
               required:
                 - exporter
+              # Names the upstream agent does not know are accepted with an own
+              # agent image, which may bring more. An agent that meets an unknown
+              # name does not start.
+              x-kubernetes-validations:
+                - rule: >-
+                    !has(self.sampler) || (has(self.java) && has(self.java.image) && self.java.image != '') ||
+                    self.sampler.type in ['always_on', 'always_off', 'traceidratio', 'parentbased_always_on',
+                    'parentbased_always_off', 'parentbased_traceidratio', 'jaeger_remote', 'parentbased_jaeger_remote']
+                  message: sampler.type is not a sampler the upstream agent knows
+                - rule: >-
+                    !has(self.propagators) || (has(self.java) && has(self.java.image) && self.java.image != '') ||
+                    self.propagators.all(p, p in ['tracecontext', 'baggage', 'b3', 'b3multi', 'jaeger', 'ottrace',
+                    'xray', 'xray-lambda', 'none'])
+                  message: propagators has a name the upstream agent does not know
               properties:
                 exporter:
                   type: object
                   required:
                     - endpoint
+                  x-kubernetes-validations:
+                    - rule: "!has(self.protocol) || self.protocol != 'grpc' || self.endpoint.matches('^https?://[^/]+/?$')"
+                      message: endpoint must not have a path with protocol grpc
                   properties:
                     endpoint:
+                      description: >-
+                        OTLP endpoint, always http:// or https://, also with
+                        protocol grpc.
                       type: string
-                      pattern: '^(https?|grpc)://.*$'
+                      maxLength: 2048
+                      pattern: '^https?://[^\s/?#]+(/[^\s?#]*)?$'
                     protocol:
                       type: string
                       enum:
@@ -45,45 +66,185 @@ spec:
                         - http/protobuf
                 propagators:
                   type: array
+                  maxItems: 16
                   items:
                     type: string
+                    maxLength: 64
+                    pattern: '^[A-Za-z0-9_.-]+$'
                 sampler:
                   type: object
                   required:
                     - type
+                  x-kubernetes-validations:
+                    - rule: >-
+                        !self.type.endsWith('traceidratio') || !has(self.argument) || self.argument == '' ||
+                        (double(self.argument) >= 0.0 && double(self.argument) <= 1.0)
+                      message: argument must be a ratio from 0 to 1
                   properties:
                     type:
                       type: string
+                      maxLength: 64
+                      pattern: '^[A-Za-z0-9_.-]+$'
                     argument:
                       type: string
+                      maxLength: 1024
                 resourceAttributes:
                   type: object
+                  maxProperties: 64
+                  x-kubernetes-validations:
+                    - rule: self.all(k, k.matches('^[^\\s,=]+$'))
+                      message: keys must not be empty or contain a comma, equals sign or space
                   additionalProperties:
                     type: string
+                    maxLength: 1024
+                    # A comma would start another attribute; the agent does not
+                    # start with an empty value.
+                    pattern: '^[^,\r\n]*[^,\s][^,\r\n]*$'
                 env:
+                  description: >-
+                    Extra variables for the instrumented container. Literal values
+                    are not secret: they are readable on every instrumented pod
+                    and by anyone who can call the webhook. Take credentials from
+                    a Secret with valueFrom.secretKeyRef; it is resolved in the
+                    pod's namespace and left out when it does not exist there.
                   type: array
+                  maxItems: 128
                   items:
                     type: object
                     required:
                       - name
+                    x-kubernetes-validations:
+                      - rule: "!has(self.valueFrom) || !has(self.value) || self.value == ''"
+                        message: value and valueFrom exclude each other
                     properties:
                       name:
                         type: string
+                        maxLength: 253
+                        pattern: '^[-._a-zA-Z][-._a-zA-Z0-9]*$'
                       value:
                         type: string
+                        maxLength: 32768
                       valueFrom:
                         type: object
-                        x-kubernetes-preserve-unknown-fields: true
+                        x-kubernetes-validations:
+                          - rule: >-
+                              [has(self.fieldRef), has(self.resourceFieldRef), has(self.configMapKeyRef),
+                              has(self.secretKeyRef)].filter(x, x).size() == 1
+                            message: exactly one of fieldRef, resourceFieldRef, configMapKeyRef and secretKeyRef is needed
+                        properties:
+                          fieldRef:
+                            type: object
+                            required:
+                              - fieldPath
+                            properties:
+                              apiVersion:
+                                type: string
+                                enum:
+                                  - v1
+                              fieldPath:
+                                type: string
+                                maxLength: 512
+                                pattern: '^(metadata\.(name|namespace|uid|labels\[''[^'']+''\]|annotations\[''[^'']+''\])|spec\.(nodeName|serviceAccountName)|status\.(hostIP|hostIPs|podIP|podIPs))$'
+                          resourceFieldRef:
+                            type: object
+                            required:
+                              - resource
+                            properties:
+                              resource:
+                                type: string
+                                enum:
+                                  - limits.cpu
+                                  - limits.memory
+                                  - limits.ephemeral-storage
+                                  - requests.cpu
+                                  - requests.memory
+                                  - requests.ephemeral-storage
+                              divisor:
+                                x-kubernetes-int-or-string: true
+                                anyOf:
+                                  - type: integer
+                                  - type: string
+                                pattern: '^(0|1|1m|1k|1[MGTPE]|1[KMGTPE]i)$'
+                          configMapKeyRef:
+                            type: object
+                            required:
+                              - name
+                              - key
+                            properties:
+                              name:
+                                type: string
+                                maxLength: 253
+                                pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+                              key:
+                                type: string
+                                maxLength: 253
+                                pattern: '^[-._a-zA-Z0-9]+$'
+                              optional:
+                                type: boolean
+                          secretKeyRef:
+                            type: object
+                            required:
+                              - name
+                              - key
+                            properties:
+                              name:
+                                type: string
+                                maxLength: 253
+                                pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+                              key:
+                                type: string
+                                maxLength: 253
+                                pattern: '^[-._a-zA-Z0-9]+$'
+                              optional:
+                                type: boolean
                 java:
                   type: object
                   properties:
                     image:
                       type: string
+                      maxLength: 1024
+                      pattern: '^((([a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(:[0-9]+)?/)?[a-z0-9]+([._-]+[a-z0-9]+)*(/[a-z0-9]+([._-]+[a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@[a-z0-9]+:[a-f0-9]{32,128})?)?$'
                     extraOptions:
                       type: string
+                      maxLength: 8192
                     resources:
+                      description: >-
+                        Resources for the init container that copies the agent,
+                        used when the application container sets none. Otherwise it
+                        gets the application container's.
                       type: object
-                      x-kubernetes-preserve-unknown-fields: true
+                      x-kubernetes-validations:
+                        - rule: >-
+                            !has(self.requests) || !has(self.limits) || self.requests.all(r, !(r in self.limits) ||
+                            quantity(string(self.requests[r])).compareTo(quantity(string(self.limits[r]))) <= 0)
+                          message: requests must not be above limits
+                      properties:
+                        requests:
+                          type: object
+                          maxProperties: 3
+                          x-kubernetes-validations:
+                            - rule: self.all(r, r in ['cpu', 'memory', 'ephemeral-storage'])
+                              message: only cpu, memory and ephemeral-storage can be set
+                          additionalProperties:
+                            x-kubernetes-int-or-string: true
+                            anyOf:
+                              - type: integer
+                              - type: string
+                            maxLength: 64
+                            pattern: '^\+?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE][+-]?[0-9]+))?$'
+                        limits:
+                          type: object
+                          maxProperties: 3
+                          x-kubernetes-validations:
+                            - rule: self.all(r, r in ['cpu', 'memory', 'ephemeral-storage'])
+                              message: only cpu, memory and ephemeral-storage can be set
+                          additionalProperties:
+                            x-kubernetes-int-or-string: true
+                            anyOf:
+                              - type: integer
+                              - type: string
+                            maxLength: 64
+                            pattern: '^\+?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE][+-]?[0-9]+))?$'
                 registry:
                   type: object
                   properties:
