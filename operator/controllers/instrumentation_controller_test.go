@@ -584,3 +584,150 @@ func TestPodDigestSeesWaitingReasonAndReadiness(t *testing.T) {
 		t.Fatal("irrelevant change seen")
 	}
 }
+
+// RELI-1, RELI-3: runs of 12 minutes are too long for a kubelet back-off and
+// for maxRestarts within the trial.
+func TestSlowCrashesAreJudged(t *testing.T) {
+	// crashed is a pod whose app failed every run minutes since age minutes ago.
+	crashed := func(mode string, restarts, run, age int) *corev1.Pod {
+		p := instrumentedPod("orders-abc12-c", mode, int32(restarts))
+		p.Status.StartTime = minutesAgo(age)
+		cs := &p.Status.ContainerStatuses[0]
+		cs.State.Running = &corev1.ContainerStateRunning{StartedAt: *minutesAgo(1)}
+		cs.LastTerminationState.Terminated = &corev1.ContainerStateTerminated{ExitCode: 1, StartedAt: *minutesAgo(1 + run), FinishedAt: *minutesAgo(1)}
+		return p
+	}
+	for _, tc := range []struct {
+		name              string
+		pod               *corev1.Pod
+		reverted, healthy bool
+	}{
+		{name: "canary, second restart", pod: crashed("canary", 2, 12, 25)},
+		{name: "canary, third restart", pod: crashed("canary", 3, 12, 37), reverted: true},
+		{name: "canary seen too late", pod: crashed("canary", 120, 12, 1440)},
+		{name: "canary, sudden crash loop after the trial", pod: crashed("canary", 3, 1, 60)},
+		{name: "canary, one failure after months", pod: crashed("canary", 5, 30*1440, 90*1440), healthy: true},
+		{name: "rollout", pod: crashed("all", 120, 12, 1440)},
+		{name: "rollout, one failure after months", pod: crashed("all", 5, 30*1440, 90*1440), healthy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, c := profileFixture(t, testProfile(), tc.pod)
+			out := reconcileProfile(t, r, c)
+			w, cond := out.Status.Workloads[0], out.Status.Conditions[0]
+			if (w.State == v1.WorkloadStateReverted) != tc.reverted || podGone(t, c, tc.pod) != tc.reverted {
+				t.Fatalf("%+v", w)
+			}
+			if (cond.Status == metav1.ConditionTrue) != tc.healthy || (w.Reason == "") != tc.healthy {
+				t.Fatalf("%+v %+v", w, cond)
+			}
+		})
+	}
+}
+
+// RELI-1: the kubelet cannot create the application container, for example
+// because the injected environment refers to a missing Secret.
+func TestCanaryAppContainerThatCannotStart(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		siblings     int
+		restarts     int32
+		age          int
+		reverted     bool
+	}{
+		{name: "config error", reason: "CreateContainerConfigError", siblings: 2, age: 1440, reverted: true},
+		{name: "create error", reason: "CreateContainerError", siblings: 2, age: 5, reverted: true},
+		{name: "run error", reason: "RunContainerError", siblings: 2, age: 5, reverted: true},
+		{name: "no proof", reason: "CreateContainerConfigError", age: 1440},
+		{name: "within the grace", reason: "CreateContainerConfigError", siblings: 2, age: 1},
+		{name: "ran with the agent before", reason: "CreateContainerConfigError", siblings: 2, restarts: 1, age: 1440},
+		{name: "own image", reason: "ImagePullBackOff", siblings: 2, age: 1440},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			canary := instrumentedPod("orders-abc12-c", "canary", tc.restarts)
+			canary.Status.StartTime = minutesAgo(tc.age)
+			canary.Status.ContainerStatuses[0].State = waiting(tc.reason)
+			objects := []client.Object{testProfile(), canary}
+			for i := 0; i < tc.siblings; i++ {
+				s := instrumentedPod("orders-abc12-s"+string(rune('0'+i)), "canary", 0)
+				delete(s.Labels, v1.LabelInstrumented)
+				s.Annotations = nil
+				s.Status.Conditions = []corev1.PodCondition{ready("True", minutesAgo(1))}
+				objects = append(objects, s)
+			}
+			r, c := profileFixture(t, objects...)
+			out := reconcileProfile(t, r, c)
+			w := out.Status.Workloads[0]
+			if (w.State == v1.WorkloadStateReverted) != tc.reverted || podGone(t, c, canary) != tc.reverted {
+				t.Fatalf("%+v", w)
+			}
+			if !tc.reverted && (w.Reason == "") != (tc.age < 3) {
+				t.Fatalf("not reported: %+v", w)
+			}
+		})
+	}
+}
+
+// RELI-1: with restartPolicy Never a failing agent init container fails the
+// whole pod, and every retry of the Job would be the next canary.
+func TestJobPodFailedByAgentInitContainer(t *testing.T) {
+	jobPod := func(name, mode string) *corev1.Pod {
+		p := pendingPod(name, mode, "", 5)
+		delete(p.Labels, "pod-template-hash")
+		delete(p.Annotations, v1.AnnotationInstrumentationRevision)
+		p.OwnerReferences[0].Kind, p.OwnerReferences[0].Name, p.OwnerReferences[0].UID = "Job", "import", "job-1"
+		p.Spec.RestartPolicy = corev1.RestartPolicyNever
+		p.Status.Phase = corev1.PodFailed
+		p.Status.InitContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, FinishedAt: *minutesAgo(4)}}
+		return p
+	}
+	t.Run("canary", func(t *testing.T) {
+		failed := jobPod("import-a", "canary")
+		r, c := profileFixture(t, testProfile(), failed)
+		out := reconcileProfile(t, r, c)
+		if len(out.Status.Workloads) != 1 || out.Status.Workloads[0].State != v1.WorkloadStateReverted || out.Status.Workloads[0].Pods != 0 || out.Status.PodsInstrumented != 0 {
+			t.Fatalf("%+v", out.Status)
+		}
+		if podGone(t, c, failed) {
+			t.Fatal("a failed Job pod holds the logs and the Job's failure count")
+		}
+		// The Job's next pod starts without the agent, also much later.
+		r.Now = func() time.Time { return testNow.Add(24 * time.Hour) }
+		out = reconcileProfile(t, r, c)
+		next := jobPod("import-b", "canary")
+		delete(next.Labels, v1.LabelInstrumented)
+		next.Annotations = nil
+		next.Spec.InitContainers = nil
+		if res := instrument.Decide(instrument.Input{Pod: next, Namespace: "shop", Workload: instrument.OwnerOf(next), Profile: out}); res.Code != instrument.CodeReverted {
+			t.Fatalf("next pod: %+v", res)
+		}
+	})
+	t.Run("rollout", func(t *testing.T) {
+		r, c := profileFixture(t, testProfile(), jobPod("import-a", "all"))
+		out := reconcileProfile(t, r, c)
+		if cond := out.Status.Conditions[0]; cond.Reason != "PodsFailing" || out.Status.Workloads[0].State != v1.WorkloadStateRolled {
+			t.Fatalf("%+v", out.Status)
+		}
+		r.Now = func() time.Time { return testNow.Add(2 * time.Hour) }
+		if out = reconcileProfile(t, r, c); out.Status.Conditions[0].Status != metav1.ConditionTrue {
+			t.Fatalf("an old failure is still reported: %+v", out.Status)
+		}
+	})
+	for name, change := range map[string]func(*corev1.Pod){
+		"evicted": func(p *corev1.Pod) { p.Status.Reason = "Evicted" },
+		"drained": func(p *corev1.Pod) {
+			p.Status.Conditions = []corev1.PodCondition{{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue}}
+		},
+		"application failed": func(p *corev1.Pod) {
+			p.Status.InitContainerStatuses[0].State.Terminated.ExitCode = 0
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := jobPod("import-a", "canary")
+			change(p)
+			r, c := profileFixture(t, testProfile(), p)
+			if out := reconcileProfile(t, r, c); len(out.Status.Workloads) != 0 {
+				t.Fatalf("%+v", out.Status)
+			}
+		})
+	}
+}

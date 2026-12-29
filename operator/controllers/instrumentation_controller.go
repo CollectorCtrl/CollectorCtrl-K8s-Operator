@@ -181,7 +181,13 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 	total := int32(0)
 	for i := range pods {
 		p := &pods[i]
-		if p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		canary := p.Annotations[v1.AnnotationInstrumentationMode] == v1.InstrumentModeCanary
+		failedAt, agentFailed := failedInAgentInit(p)
+		// An old failed Job pod says nothing about the profile today, but its
+		// canary revert must last as long as the Job may create pods.
+		agentFailed = agentFailed && (canary || now.Sub(failedAt) < recentFailure)
+		finished := p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+		if p.DeletionTimestamp != nil || (finished && !agentFailed) {
 			continue
 		}
 		w := instrument.OwnerOf(p)
@@ -200,15 +206,29 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 			}
 			groups[k] = g
 		}
-		g.Pods++
-		total++
+		if !finished {
+			g.Pods++
+			total++
+		}
 		if p.Annotations[v1.AnnotationInstrumentationMode] == v1.InstrumentModeAll {
 			g.Mode = v1.InstrumentModeAll
 			if g.State != v1.WorkloadStateReverted {
 				g.State = v1.WorkloadStateRolled
 			}
 		}
-		canary := p.Annotations[v1.AnnotationInstrumentationMode] == v1.InstrumentModeCanary
+		if finished {
+			// The Job creates the next pod itself; this one stays for its logs.
+			reason := "pod " + p.Name + ": agent init container failed, so the application never ran"
+			switch {
+			case g.State == v1.WorkloadStateReverted:
+			case canary:
+				g.State, g.Reason, g.LastTransition = v1.WorkloadStateReverted, "canary "+reason, &now
+				logf.FromContext(ctx).Info("canary reverted", "workload", w.Kind+"/"+w.Name, "namespace", p.Namespace, "pod", p.Name, "reason", g.Reason, "deletePod", false)
+			case troubles[k] == "":
+				g.Reason, troubles[k] = reason, reason
+			}
+			continue
+		}
 		if canary && g.State == v1.WorkloadStateReverted {
 			// Every failing canary of the revision goes, not only the first, and
 			// again on each pass until it is gone. A pod that was on trial when
@@ -425,6 +445,9 @@ const (
 	// shortRun is the run time after which the kubelet resets the restart
 	// back-off. Two shorter runs in a row are a crash loop.
 	shortRun = 10 * time.Minute
+	// recentFailure is how long a failure counts as current. A container that
+	// fails twice within it is in trouble, although the kubelet never backs off.
+	recentFailure = time.Hour
 )
 
 // startErrors are the waiting reasons of a container the kubelet cannot start.
@@ -434,11 +457,17 @@ var startErrors = map[string]bool{
 	"CreateContainerConfigError": true, "CreateContainerError": true, "RunContainerError": true,
 }
 
+// createErrors are the startErrors that the injected environment and mount can
+// cause in an application container. It never causes an image pull error there.
+var createErrors = map[string]bool{
+	"CreateContainerConfigError": true, "CreateContainerError": true, "RunContainerError": true,
+}
+
 // canaryFailing reports whether the agent is to blame for a canary pod's
 // trouble. at is the moment that decides whether the trial is over.
 //
-// An application that never becomes Ready may have been slow or broken before,
-// so that alone is no proof. It counts only when at least two pods of the same
+// An application that never starts or never becomes Ready may have been slow or
+// broken before, so that alone is no proof. It counts only when at least two pods of the same
 // revision without the agent are Ready and none is unready. (With one, an
 // application that keeps a standby replica unready would be blamed.)
 func (r *InstrumentationReconciler) canaryFailing(ctx context.Context, p *corev1.Pod, maxRestarts int32, at time.Time) (string, bool) {
@@ -449,12 +478,29 @@ func (r *InstrumentationReconciler) canaryFailing(ctx context.Context, p *corev1
 	if c := neverReady(p, now); c != "" && r.siblingsReady(ctx, p) {
 		return fmt.Sprintf("canary pod %s: container %s is not ready %s after its start with the agent, pods without the agent are", p.Name, c, readyDeadline), true
 	}
-	if at.Sub(appStart(p)) >= canaryTrial {
+	statuses := instrumentedStatuses(p)
+	for _, cs := range statuses {
+		// RestartCount 0: a container that ran before did start with the agent.
+		if w := cs.State.Waiting; w != nil && createErrors[w.Reason] && cs.RestartCount == 0 && now.Sub(appStart(p)) >= startErrorDeadline && r.siblingsReady(ctx, p) {
+			return fmt.Sprintf("canary pod %s: container %s cannot start with the agent (%s), pods without the agent run", p.Name, cs.Name, w.Reason), true
+		}
+	}
+	if age := at.Sub(appStart(p)); age >= canaryTrial {
+		// Runs of shortRun and more are too long to reach maxRestarts within the
+		// trial, so they get one trial period per restart. Shorter runs would
+		// have: they started later and are not blamed on the agent.
+		for _, cs := range statuses {
+			last := cs.LastTerminationState.Terminated
+			if cs.RestartCount >= maxRestarts && age < time.Duration(maxRestarts)*canaryTrial &&
+				last != nil && last.ExitCode != 0 && last.FinishedAt.Sub(last.StartedAt.Time) >= shortRun {
+				return fmt.Sprintf("canary pod %s: container %s failed and restarted %d times with the agent", p.Name, cs.Name, cs.RestartCount), true
+			}
+		}
 		return "", false
 	}
 	var restarts int32
 	crash := ""
-	for _, cs := range instrumentedStatuses(p) {
+	for _, cs := range statuses {
 		restarts += cs.RestartCount
 		if cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" {
 			crash = cs.Name
@@ -602,8 +648,36 @@ func crashLooping(cs corev1.ContainerStatus, now time.Time) bool {
 		return true
 	}
 	last := cs.LastTerminationState.Terminated
-	return cs.RestartCount >= 2 && last != nil && last.FinishedAt.Sub(last.StartedAt.Time) < shortRun &&
-		(cs.State.Running == nil || now.Sub(cs.State.Running.StartedAt.Time) < shortRun)
+	if cs.RestartCount < 2 || last == nil {
+		return false
+	}
+	limit := shortRun
+	if last.ExitCode != 0 {
+		limit = recentFailure
+	}
+	return last.FinishedAt.Sub(last.StartedAt.Time) < limit &&
+		(cs.State.Running == nil || now.Sub(cs.State.Running.StartedAt.Time) < limit)
+}
+
+// failedInAgentInit reports whether the agent init container failed a pod that
+// does not restart its containers (Jobs, bare pods), and when. Such a pod goes
+// to phase Failed at once. A pod the kubelet or a drain stopped, also with a
+// non-zero exit code, does not count.
+func failedInAgentInit(p *corev1.Pod) (time.Time, bool) {
+	if p.Status.Phase != corev1.PodFailed || p.Spec.RestartPolicy != corev1.RestartPolicyNever || p.Status.Reason != "" {
+		return time.Time{}, false
+	}
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.DisruptionTarget && c.Status == corev1.ConditionTrue {
+			return time.Time{}, false
+		}
+	}
+	for _, cs := range p.Status.InitContainerStatuses {
+		if t := cs.State.Terminated; cs.Name == instrument.InitContainerName && t != nil && t.ExitCode != 0 {
+			return t.FinishedAt.Time, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // instrumentedStatuses returns the statuses of the containers that carry the
