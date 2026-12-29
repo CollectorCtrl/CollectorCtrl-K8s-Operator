@@ -55,7 +55,8 @@ rules:
 {{- end }}
 {{- if .Values.instrumentation.enabled }}
   # Java auto-instrumentation: profiles and their status, namespace labels for
-  # injector selectors, and deleting a failing canary pod (autoRevert).
+  # injector selectors, and evicting a failing canary pod (autoRevert). Delete
+  # is for a pod that is not Ready and whose disruption budget refuses eviction.
   - apiGroups: ["collectorctrl.io"]
     resources: ["instrumentations"]
     verbs: ["get", "list", "watch"]
@@ -68,6 +69,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["delete"]
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
 {{- if .Values.instrumentation.registryCredentialSecrets }}
   - apiGroups: [""]
     resources: ["secrets"]
@@ -135,6 +139,9 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["delete"]
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
 {{- if .Values.instrumentation.registryCredentialSecrets }}
   - apiGroups: [""]
     resources: ["secrets"]
