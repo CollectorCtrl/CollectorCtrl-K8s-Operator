@@ -1,0 +1,36 @@
+name: Known vulnerabilities
+
+# New advisories appear without a commit. Checks main and the last release every
+# day, so neither stays vulnerable unnoticed between changes.
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    name: govulncheck (${{ matrix.ref }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [main, last release]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the last release tag
+        if: matrix.ref == 'last release'
+        run: git checkout "$(git tag --list 'v*' --sort=-version:refname | grep -v -- - | head -1)"
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - run: make vuln

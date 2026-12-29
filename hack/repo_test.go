@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 CollectorCtrl
+
+// Package hack tests the parts of the repository that are not Go code: the
+// Helm chart's guards, the documented commands and claims, and the release
+// workflow.
+package hack
+
+import (
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+const chart = "../helm-charts/collectorctrl-operator"
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// helmTemplate renders the chart. Helm is required in CI and optional locally.
+func helmTemplate(t *testing.T, set string) (string, error) {
+	t.Helper()
+	if _, err := exec.LookPath("helm"); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("helm is not installed")
+		}
+		t.Skip("helm is not installed")
+	}
+	out, err := exec.Command("helm", "template", "ci", chart, "--set", "opamp.enrollmentSecret=x", "--set", set).CombinedOutput()
+	return string(out), err
+}
+
+func TestChartRefusesUnsafeInstrumentationValues(t *testing.T) {
+	const profile = "instrumentation.enabled=true,instrumentation.defaultProfile.create=true,"
+	for name, tc := range map[string]struct {
+		set  string
+		want string // part of the error; empty means the chart must render
+	}{
+		"defaults":                 {"", ""},
+		"enabled":                  {"instrumentation.enabled=true", ""},
+		"namespace-scoped only":    {"rbac.clusterScoped=false,clusterID=ci", ""},
+		"namespace-scoped enabled": {"rbac.clusterScoped=false,clusterID=ci,instrumentation.enabled=true", "needs rbac.clusterScoped=true"},
+		// What --reuse-values leaves of the values after an upgrade from 0.8.
+		"defaults missing":        {"instrumentation=null", "--reset-then-reuse-values"},
+		"misspelled section":      {"instrumention.enabled=true", "instrumention"},
+		"misspelled key":          {"instrumentation.enabld=true", "enabld"},
+		"not a boolean":           {"instrumentation.enabled=yes", "want boolean"},
+		"timeout too long":        {"instrumentation.webhook.timeoutSeconds=60", "timeoutSeconds"},
+		"endpoint without scheme": {profile + "instrumentation.defaultProfile.exporterEndpoint=otel:4318", "exporterEndpoint"},
+		// The Java agent does not start with it, and the CRD refuses it.
+		"grpc endpoint": {profile + "instrumentation.defaultProfile.exporterEndpoint=grpc://otel:4317", "exporterEndpoint"},
+		"valid profile": {profile + "instrumentation.defaultProfile.exporterEndpoint=http://otel:4318," +
+			"instrumentation.defaultProfile.sampler.type=parentbased_traceidratio,instrumentation.defaultProfile.sampler.argument=0.25", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := helmTemplate(t, tc.set)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("chart does not render: %s", out)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(out, tc.want) {
+				t.Fatalf("want an error with %q, got err=%v: %.400s", tc.want, err, out)
+			}
+		})
+	}
+}
+
+// A sampler argument of 0 means "no traces"; without it the SDK samples all.
+func TestDefaultProfileSamplerArgument(t *testing.T) {
+	for set, want := range map[string]string{"argument=0": `argument: "0"`, "argument=0.25": `argument: "0.25"`, "argument=": "", "type=always_on": ""} {
+		out, err := helmTemplate(t, "instrumentation.enabled=true,instrumentation.defaultProfile.create=true,"+
+			"instrumentation.defaultProfile.exporterEndpoint=http://otel:4318,"+
+			"instrumentation.defaultProfile.sampler.type=parentbased_traceidratio,instrumentation.defaultProfile.sampler."+set)
+		if err != nil {
+			t.Fatalf("%s: %s", set, out)
+		}
+		if got := regexp.MustCompile(`argument: .*`).FindString(out); got != want {
+			t.Errorf("%s renders %q, want %q", set, got, want)
+		}
+	}
+}
+
+// clusterPermissions lists what the ClusterRoles in a manifest grant.
+func clusterPermissions(t *testing.T, manifest string) map[string]bool {
+	t.Helper()
+	granted := map[string]bool{}
+	for dec := yaml.NewDecoder(strings.NewReader(manifest)); ; {
+		var role struct {
+			Kind  string
+			Rules []struct {
+				APIGroups     []string `yaml:"apiGroups"`
+				Resources     []string
+				ResourceNames []string `yaml:"resourceNames"`
+				Verbs         []string
+			}
+		}
+		if err := dec.Decode(&role); errors.Is(err, io.EOF) {
+			return granted
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if role.Kind != "ClusterRole" {
+			continue
+		}
+		for _, r := range role.Rules {
+			for _, group := range r.APIGroups {
+				for _, resource := range r.Resources {
+					for _, verb := range r.Verbs {
+						granted[strings.TrimSpace(verb+" "+group+"/"+resource+" "+strings.Join(r.ResourceNames, ","))] = true
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestRawManifestsGrantWhatTheChartGrants(t *testing.T) {
+	raw := clusterPermissions(t, read(t, "../deploy/rbac.yaml")+"\n---\n"+read(t, "../deploy/webhook.yaml"))
+	// Without it a reverted canary that is Ready is never removed.
+	if !raw["create /pods/eviction"] {
+		t.Error("deploy/webhook.yaml does not grant create on pods/eviction")
+	}
+	rendered, err := helmTemplate(t, "instrumentation.enabled=true,fullnameOverride=collectorctrl-operator")
+	if err != nil {
+		t.Fatal(rendered)
+	}
+	want := clusterPermissions(t, rendered)
+	if len(want) == 0 {
+		t.Fatal("the chart renders no ClusterRole")
+	}
+	for p := range want {
+		if !raw[p] {
+			t.Errorf("deploy/ lacks a permission of the chart: %s", p)
+		}
+	}
+}
+
+// The operator logs a revert again on every pass until it sees the deletion.
+func TestE2ECountsRevertedPodsOnce(t *testing.T) {
+	def := regexp.MustCompile(`(?m)^reverted_pods\(\).*$`).FindString(read(t, "e2e-kind.sh"))
+	if def == "" {
+		t.Fatal("e2e-kind.sh has no reverted_pods function")
+	}
+	line := func(pod string) string {
+		return "2026-12-29T18:00:00Z\tINFO\tinstrumentation\tcanary reverted\t" +
+			`{"controller": "instrumentation", "workload": "Deployment/flaky", "namespace": "shop", "pod": "` + pod +
+			`", "reason": "canary pod ` + pod + `: agent init container is crash-looping", "deletePod": true}` + "\n"
+	}
+	cmd := exec.Command("bash", "-c", def+"\nreverted_pods")
+	cmd.Stdin = strings.NewReader(line("flaky-1-a") + "INFO\tstarting manager\n" + line("flaky-1-a") + line("flaky-1-b"))
+	out, err := cmd.Output()
+	if err != nil || string(out) != "flaky-1-a\nflaky-1-b\n" {
+		t.Errorf("reverted_pods printed %q, %v", out, err)
+	}
+}
+
+// The former 256Mi limit was exceeded at about 2,000 pods.
+func TestDefaultMemoryLimit(t *testing.T) {
+	var values struct {
+		Resources struct{ Limits struct{ Memory string } }
+	}
+	if err := yaml.Unmarshal([]byte(read(t, chart+"/values.yaml")), &values); err != nil {
+		t.Fatal(err)
+	}
+	if values.Resources.Limits.Memory != "1Gi" {
+		t.Errorf("chart default memory limit is %q", values.Resources.Limits.Memory)
+	}
+	if !strings.Contains(read(t, "../deploy/deployment.yaml"), "memory: 1Gi") {
+		t.Error("deploy/deployment.yaml does not mirror the chart's memory limit")
+	}
+}
+
+func TestDocumentation(t *testing.T) {
+	docs, err := filepath.Glob("../docs/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reuse := regexp.MustCompile(`(?m)^\s*(helm|--).*--reuse-values`)
+	for _, path := range append(docs, "../README.md", "../SECURITY.md", "../deploy/README.md") {
+		text := read(t, path)
+		if reuse.MatchString(text) {
+			t.Errorf("%s: --reuse-values drops the new chart's defaults; use --reset-then-reuse-values", path)
+		}
+		if strings.Contains(text, "never block a pod start") {
+			t.Errorf("%s promises that a pod start is never blocked; an agent image that cannot be pulled does", path)
+		}
+	}
+	for path, wants := range map[string][]string{
+		"../SECURITY.md":                  {"| 0.9.x | Yes |", "**Evicts** a failing canary pod", "`create` on `pods/eviction`", "their names and values are sent", "Image registries, only when"},
+		"../docs/auto-instrumentation.md": {"## Turn it off", "## What can still stop a pod", "`pods/eviction`"},
+		"../docs/installation.md":         {"## Sizing", "instrumentations.collectorctrl.io", "**the operator may be down**"},
+	} {
+		text := read(t, path)
+		for _, want := range wants {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s lacks %q", path, want)
+			}
+		}
+	}
+}
+
+func TestReleaseWaitsForCI(t *testing.T) {
+	type workflow struct {
+		On   map[string]any
+		Jobs map[string]struct {
+			Needs any
+			Uses  string
+			If    string
+		}
+	}
+	load := func(name string) (w workflow) {
+		if err := yaml.Unmarshal([]byte(read(t, "../.github/workflows/"+name)), &w); err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	release := load("release.yml")
+	if _, ok := release.On["workflow_call"]; !ok || len(release.On) != 1 {
+		t.Errorf("release.yml must only be called by CI, triggers: %v", release.On)
+	}
+	job := load("build-operator.yml").Jobs["release"]
+	if job.Uses != "./.github/workflows/release.yml" || job.Needs != "image" || !strings.Contains(job.If, "refs/tags/v") {
+		t.Errorf("CI must call release.yml for tags after the image job: %+v", job)
+	}
+}
+
+// Minimum versions without the advisories of 0.9.0 that govulncheck reported
+// as reachable (GO-2026-6859, -7037, -7039, -7049, -7051, -7052).
+func TestPatchedDependencies(t *testing.T) {
+	mod := read(t, "../go.mod")
+	for pattern, minimum := range map[string][3]int{
+		`(?m)^toolchain go(\d+)\.(\d+)\.(\d+)$`:          {1, 26, 12},
+		`(?m)^\s*golang\.org/x/net v(\d+)\.(\d+)\.(\d+)`: {0, 64, 0},
+	} {
+		m := regexp.MustCompile(pattern).FindStringSubmatch(mod)
+		if m == nil {
+			t.Errorf("go.mod has no line matching %s", pattern)
+			continue
+		}
+		for i, least := range minimum {
+			got, _ := strconv.Atoi(m[i+1])
+			if got > least {
+				break
+			}
+			if got < least {
+				t.Errorf("%s is older than %v", strings.TrimSpace(m[0]), minimum)
+				break
+			}
+		}
+	}
+}
