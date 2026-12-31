@@ -89,6 +89,15 @@
                   "type": "boolean"
                 }
               }
+            },
+            "rollout": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "autoRevert": {
+                  "type": "boolean"
+                }
+              }
             }
           }
         },

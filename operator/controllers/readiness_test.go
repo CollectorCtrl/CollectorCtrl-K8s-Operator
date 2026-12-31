@@ -403,3 +403,36 @@ func TestReportSaysWhenTheNextRestartChangesTheProfile(t *testing.T) {
 	}
 	noteNextProfile(nil, next)
 }
+
+func TestReportExplainsPodsWithoutANote(t *testing.T) {
+	since := metav1.NewTime(time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC))
+	hook := func(exclude string) *readiness.Injector {
+		return readiness.OwnInjector(readiness.ClassifyWebhooks([]admissionv1.MutatingWebhookConfiguration{{
+			ObjectMeta: metav1.ObjectMeta{Name: "x-java", CreationTimestamp: since},
+			Webhooks: []admissionv1.MutatingWebhook{{Name: "java.instrumentation.collectorctrl.io",
+				Rules:             []admissionv1.RuleWithOperations{{Operations: []admissionv1.OperationType{admissionv1.Create}, Rule: admissionv1.Rule{Resources: []string{"pods"}}}},
+				NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "kubernetes.io/metadata.name", Operator: metav1.LabelSelectorOpNotIn, Values: []string{exclude}}}}}}}}))
+	}
+	pod := func(created time.Time, annotations map[string]string) corev1.Pod {
+		return corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(created), Annotations: annotations, Labels: map[string]string{v1.LabelInstrumentJava: "true"}}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	}
+	before, after := since.Add(-time.Hour), since.Add(time.Hour)
+	for name, c := range map[string]struct {
+		own           *readiness.Injector
+		pods          []corev1.Pod
+		state, reason string
+	}{
+		"missed":           {hook("other"), []corev1.Pod{pod(after, nil), pod(before, nil)}, "pending", "missed: 1 of 2"},
+		"older than it":    {hook("other"), []corev1.Pod{pod(before, nil)}, "pending", ""},
+		"excluded":         {hook("shop"), []corev1.Pod{pod(after, nil)}, "skipped", "namespace_excluded: "},
+		"no webhook":       {nil, []corev1.Pod{pod(after, nil)}, "skipped", "webhook_missing: "},
+		"nothing runs yet": {hook("other"), nil, "pending", ""},
+	} {
+		tmpl := corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.LabelInstrumentJava: "true"}}}
+		st := instrumentationState(tmpl, c.pods, nil, "shop", "Deployment", "orders")
+		noteMissed(st, tmpl.Labels, c.pods, c.own, map[string]string{"kubernetes.io/metadata.name": "shop"})
+		if st.State != c.state || !strings.HasPrefix(st.Reason, c.reason) || (c.reason == "" && st.Reason != "") {
+			t.Errorf("%s: %s %q", name, st.State, st.Reason)
+		}
+	}
+}

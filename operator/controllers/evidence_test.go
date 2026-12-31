@@ -60,6 +60,32 @@ func TestRevertKeepsHowTheCanaryEnded(t *testing.T) {
 	}
 }
 
+// A full rollout replaces its failing pods as well.
+func TestRolloutRevertKeepsHowAPodEnded(t *testing.T) {
+	profile := &v1.Instrumentation{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "collectorctrl-operator"},
+		Spec: v1.InstrumentationSpec{Exporter: v1.ExporterSpec{Endpoint: "http://gw:4318"}}}
+	crashing := instrumentedPod("orders-abc12-a", "all", 3)
+	crashing.Status.ContainerStatuses[0].LastTerminationState = terminated("OOMKilled", 137, minutesAgo(1))
+	r, c := profileFixture(t, profile, crashing, instrumentedPod("orders-abc12-b", "all", 0))
+	for _, when := range []string{"the revert", "the next pass"} {
+		w := reconcileProfile(t, r, c).Status.Workloads[0]
+		if w.Mode != "all" || w.State != v1.WorkloadStateReverted || w.LastExit == nil || w.LastExit.Reason != "OOMKilled" || w.LastExit.ExitCode != 137 {
+			t.Fatalf("after %s: %+v exit %+v", when, w, w.LastExit)
+		}
+	}
+
+	// Agent and application fail in different pods: the exit goes with the reason.
+	blocked := instrumentedPod("orders-abc12-a", "all", 0)
+	blocked.Status.ContainerStatuses = nil
+	blocked.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: instrument.InitContainerName, RestartCount: 3, State: terminated("Error", 2, minutesAgo(2))}}
+	crashing = instrumentedPod("orders-abc12-b", "all", 3)
+	crashing.Status.ContainerStatuses[0].LastTerminationState = terminated("OOMKilled", 137, minutesAgo(1))
+	r, c = profileFixture(t, profile.DeepCopy(), blocked, crashing)
+	if w := reconcileProfile(t, r, c).Status.Workloads[0]; !strings.Contains(w.Reason, "agent init container") || w.LastExit == nil || w.LastExit.Container != instrument.InitContainerName {
+		t.Errorf("%+v exit %+v", w, w.LastExit)
+	}
+}
+
 func TestLastExit(t *testing.T) {
 	pod := func(edit func(*corev1.Pod)) *corev1.Pod {
 		p := instrumentedPod("p", "canary", 0)
@@ -128,7 +154,7 @@ func TestReadinessCarriesTheEvidenceForARollout(t *testing.T) {
 	edited := profile.DeepCopy() // its status is about the version before
 	edited.Name, edited.Namespace, edited.Generation, edited.Spec.Exporter = "own", "pay", 3, v1.ExporterSpec{Endpoint: "http://gw:4317", Protocol: "grpc"}
 	off := false
-	edited.Spec.Canary.AutoRevert = &off
+	edited.Spec.Canary.AutoRevert, edited.Spec.Rollout.AutoRevert = &off, &off
 
 	o := readinessFixture(t, false, orders, flakyApp, replicaSet(orders), replicaSet(flakyApp), canary, plain, flaky, profile, edited)
 	o.InstrumentationEnabled, o.OperatorNamespace = true, "collectorctrl-operator"
@@ -155,11 +181,11 @@ func TestReadinessCarriesTheEvidenceForARollout(t *testing.T) {
 		t.Fatalf("auto-instrumentation: %+v", ai)
 	}
 	want := opamp.InstrumentationProfile{Namespace: "collectorctrl-operator", Name: "default", Default: true, Endpoint: "https://gw.example:4318", Protocol: "http/protobuf",
-		MaxRestarts: 3, AutoRevert: true, Pods: 1, Conditions: []opamp.ProfileCondition{{Type: "Ready", Status: "False", Reason: "InvalidProfile", Message: "must not have a query", Since: &since}}}
+		MaxRestarts: 3, AutoRevert: true, RolloutAutoRevert: true, Pods: 1, Conditions: []opamp.ProfileCondition{{Type: "Ready", Status: "False", Reason: "InvalidProfile", Message: "must not have a query", Since: &since}}}
 	if !reflect.DeepEqual(ai.Profiles[0], want) {
 		t.Errorf("profile %+v\nwant %+v", ai.Profiles[0], want)
 	}
-	if p := ai.Profiles[1]; p.Default || p.AutoRevert || p.Protocol != "grpc" || p.Conditions != nil {
+	if p := ai.Profiles[1]; p.Default || p.AutoRevert || p.RolloutAutoRevert || p.Protocol != "grpc" || p.Conditions != nil {
 		t.Errorf("edited profile: %+v", p)
 	}
 	raw, _ := json.Marshal(rep)

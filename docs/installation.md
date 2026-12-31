@@ -181,8 +181,8 @@ auto-instrumentation keeps its old pods until new ones are ready. Look at `kubec
 
 ### From 0.9.2
 
-- Apply the CRDs as shown above. With the old one the operator works, but a reverted canary lacks `lastExit`, how it
-  ended.
+- Apply the CRDs as shown above. With the old one the operator works, but a reverted workload lacks `lastExit`, how
+  its failing pod ended.
 - With `instrumentation.enabled=true`, a second Deployment `collectorctrl-operator-injector` with two pods takes over
   the webhook and the canary watch. Check that a `ResourceQuota` on the operator's namespace leaves room for them
   (requests 100m CPU and 256 MiB in total, limits 1 CPU and 1 GiB, and one more pod during upgrades).
@@ -192,6 +192,10 @@ auto-instrumentation keeps its old pods until new ones are ready. Look at `kubec
   `app.kubernetes.io/name: collectorctrl-operator-injector`.
 - If you create service accounts yourself (`serviceAccount.create=false`), name one in
   `instrumentation.webhook.serviceAccountName`; otherwise the observer's account gets the injector's permissions too.
+- **Workloads with the label `"true"` are now guarded like canaries.** Pods whose agent cannot start are replaced by ones
+  without it, also those that hang at the moment of the upgrade ([rules](auto-instrumentation.md#full-rollouts)). To keep
+  the former behaviour, set `rollout.autoRevert: false` in your profiles
+  (`instrumentation.defaultProfile.rollout.autoRevert`) and apply the CRDs first.
 - With raw manifests, apply `deploy/rbac.yaml`, `deploy/webhook.yaml` and `deploy/deployment.yaml` together.
 
 ### From 0.9.1

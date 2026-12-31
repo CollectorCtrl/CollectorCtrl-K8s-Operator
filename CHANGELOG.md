@@ -6,9 +6,15 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 A webhook that is always there, and what CollectorCtrl needs to show a rollout properly. Apply the CRDs when upgrading:
-with the old one, a reverted canary lacks how it ended. Servers that do not know the new report fields ignore them.
+with the old one, a reverted workload lacks how its pod ended. Servers that do not know the new report fields ignore them.
 
 ### Added
+- **Full rollouts are guarded, not only canaries.** When a fifth or more of the pods labelled `"true"` fail with the
+  agent, the revision is reverted and the failing pods are replaced. If the application crashes without the agent too, the
+  operator stops after one pod and says so. `rollout.autoRevert: false` in a profile switches it off.
+- **The report tells why pods have no agent** when the webhook left no note: it did not answer when they were created
+  (`missed`), leaves out their namespace (`namespace_excluded`), or is not registered (`webhook_missing`). Before, all
+  of them read as "pending".
 - **The auto-instrumentation webhook is highly available.** It runs with the canary watch in its own Deployment,
   `collectorctrl-operator-injector`, with two pods, a disruption budget and rolling upgrades. Before, new pods missed the
   agent and failing canaries were not reverted whenever the single operator pod was away. See "From 0.9.2" in
@@ -17,8 +23,8 @@ with the old one, a reverted canary lacks how it ended. Servers that do not know
   `serviceAccountName`.
 - **The report says how a rollout goes.** For each opted-in workload: since when it is in its state, how many pods with
   the agent are Ready, their restarts, and how a container with the agent last ended (reason and exit code).
-- **A revert keeps how the canary ended.** The pod is removed, and with it the exit reason; the profile's status now
-  has it as `lastExit`. The termination message is not copied, because it can hold log lines.
+- **A revert keeps how the failing pod ended.** The pod is replaced, and with it goes the exit reason; the profile's
+  status now has it as `lastExit`. The termination message is not copied, because it can hold log lines.
 - **The report says whether auto-instrumentation is on**, and lists the profiles with their conditions, such as
   `AgentCannotStart`. Before, only `kubectl` showed them.
 - **`readiness.namespaceLabels`** sends the namespace labels you name, such as `team`, to group applications by owner.
@@ -32,6 +38,7 @@ with the old one, a reverted canary lacks how it ended. Servers that do not know
 - `leaderElection.enabled` no longer grants write access to every Lease in the cluster.
 
 ### Fixed
+- A failing canary pod without a controller is no longer evicted: nothing would have created it again.
 - The webhook certificate is renewed before it expires. Before, it lasted one year and injection would have stopped
   without a word in an operator that ran longer.
 - A canary admitted a moment ago is now always seen, so two canaries are possible only for pods created at the same

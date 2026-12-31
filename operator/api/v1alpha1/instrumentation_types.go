@@ -104,6 +104,9 @@ type InstrumentationSpec struct {
 	// Canary controls the one-pod-first rollout and its automatic revert.
 	// +optional
 	Canary CanarySpec `json:"canary,omitempty"`
+	// Rollout controls full rollouts.
+	// +optional
+	Rollout RolloutSpec `json:"rollout,omitempty"`
 
 	// DecodeError names the fields of a stored object that could not be
 	// decoded, comma-separated. It is not part of the API.
@@ -222,6 +225,16 @@ type CanarySpec struct {
 	AutoRevert *bool `json:"autoRevert,omitempty"`
 }
 
+// RolloutSpec protects workloads whose pods all get the agent (label "true").
+type RolloutSpec struct {
+	// AutoRevert stops the agent for a workload revision when a fifth of its
+	// pods or more fail with it, by the same signs as a canary, and replaces
+	// the failing pods by ones without the agent (default true). Pods that work
+	// keep it. With false failures are only reported.
+	// +optional
+	AutoRevert *bool `json:"autoRevert,omitempty"`
+}
+
 // InstrumentationStatus is the observed state of an Instrumentation profile.
 type InstrumentationStatus struct {
 	// PodsInstrumented counts pods in the cluster carrying this profile's agent.
@@ -258,8 +271,8 @@ type InstrumentedWorkload struct {
 	// Reason explains a revert.
 	// +optional
 	Reason string `json:"reason,omitempty"`
-	// LastExit is how a container of the canary last ended before the revert,
-	// which removes the pod.
+	// LastExit is how a container of a failing pod last ended before the
+	// revert, which removes the pod.
 	// +optional
 	LastExit *ContainerExit `json:"lastExit,omitempty"`
 	// ProfileGeneration is the profile's generation when it was reverted.
@@ -338,6 +351,10 @@ func (in *Instrumentation) DeepCopyInto(out *Instrumentation) {
 	if in.Spec.Canary.MaxRestarts != nil {
 		v := *in.Spec.Canary.MaxRestarts
 		out.Spec.Canary.MaxRestarts = &v
+	}
+	if in.Spec.Rollout.AutoRevert != nil {
+		v := *in.Spec.Rollout.AutoRevert
+		out.Spec.Rollout.AutoRevert = &v
 	}
 	if in.Spec.Canary.AutoRevert != nil {
 		v := *in.Spec.Canary.AutoRevert
@@ -425,6 +442,11 @@ func (in *Instrumentation) MaxRestartsOrDefault() int32 {
 // AutoRevertEnabled reports whether failing canary pods are deleted.
 func (in *Instrumentation) AutoRevertEnabled() bool {
 	return in.Spec.Canary.AutoRevert == nil || *in.Spec.Canary.AutoRevert
+}
+
+// RolloutRevertEnabled reports whether a failing full rollout is reverted.
+func (in *Instrumentation) RolloutRevertEnabled() bool {
+	return in.Spec.Rollout.AutoRevert == nil || *in.Spec.Rollout.AutoRevert
 }
 
 // Reverted reports whether a workload revision was reverted under this profile.

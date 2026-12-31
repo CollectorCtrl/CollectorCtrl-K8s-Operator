@@ -263,6 +263,12 @@ spec:
                     autoRevert:
                       type: boolean
                       default: true
+                rollout:
+                  type: object
+                  properties:
+                    autoRevert:
+                      type: boolean
+                      default: true
             status:
               type: object
               properties:

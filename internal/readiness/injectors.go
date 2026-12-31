@@ -6,6 +6,7 @@ package readiness
 import (
 	"sort"
 	"strings"
+	"time"
 
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -30,6 +31,31 @@ type Injector struct {
 	Webhooks      []string `json:"webhooks"`
 	FailurePolicy string   `json:"failure_policy,omitempty"` // Fail on any hook wins
 	selectors     []hookSelector
+	since         time.Time
+}
+
+// OwnInjector returns this operator's own webhook.
+func OwnInjector(injectors []Injector) *Injector {
+	for i := range injectors {
+		if injectors[i].Vendor == vendorCollectorCtrl {
+			return &injectors[i]
+		}
+	}
+	return nil
+}
+
+// Since is when the webhook was registered; earlier pods never met it.
+func (i Injector) Since() time.Time { return i.since }
+
+// Covers reports whether the webhook is called for pods with these labels, no
+// matter what they ask for.
+func (i Injector) Covers(nsLabels, podLabels map[string]string) bool {
+	for _, s := range i.selectors {
+		if s.namespace.Matches(labels.Set(nsLabels)) && s.object.Matches(labels.Set(podLabels)) {
+			return true
+		}
+	}
+	return false
 }
 
 type hookSelector struct{ namespace, object labels.Selector }
@@ -81,7 +107,7 @@ func ClassifyWebhooks(configs []admissionv1.MutatingWebhookConfiguration) []Inje
 				if requestModeVendors[vendor] {
 					mode = ModeRequest
 				}
-				inj = &Injector{Name: cfg.Name, Vendor: vendor, Mode: mode}
+				inj = &Injector{Name: cfg.Name, Vendor: vendor, Mode: mode, since: cfg.CreationTimestamp.Time}
 			}
 			inj.Webhooks = append(inj.Webhooks, hook.Name)
 			if hook.FailurePolicy != nil && (inj.FailurePolicy == "" || *hook.FailurePolicy == admissionv1.Fail) {
@@ -172,10 +198,5 @@ func (i Injector) Selects(nsLabels, podLabels map[string]string, requests []Requ
 			return false
 		}
 	}
-	for _, s := range i.selectors {
-		if s.namespace.Matches(labels.Set(nsLabels)) && s.object.Matches(labels.Set(podLabels)) {
-			return true
-		}
-	}
-	return false
+	return i.Covers(nsLabels, podLabels)
 }

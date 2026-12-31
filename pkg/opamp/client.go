@@ -487,8 +487,10 @@ type InstrumentationProfile struct {
 	Endpoint    string `json:"endpoint"`          // scheme, host and port only
 	Protocol    string `json:"protocol"`
 	MaxRestarts int    `json:"max_restarts"` // of a canary, before it is reverted
-	AutoRevert  bool   `json:"auto_revert"`  // false: a revert leaves the pod running
-	Pods        int    `json:"pods"`
+	AutoRevert  bool   `json:"auto_revert"`  // of a canary; false: a revert leaves the pod running
+	// RolloutAutoRevert says whether full rollouts are reverted when they fail.
+	RolloutAutoRevert bool `json:"rollout_auto_revert"`
+	Pods              int  `json:"pods"`
 	// Conditions as in the resource's status: Ready and TakesOver. Empty until
 	// the operator has looked at the profile.
 	Conditions []ProfileCondition `json:"conditions,omitempty"`
@@ -539,7 +541,7 @@ type InstrumentationState struct {
 	ReadyPods int        `json:"ready_pods"` // of Pods
 	Restarts  int        `json:"restarts"`   // of the containers with the agent, in the running pods
 	// LastExit is how a container with the agent last ended. After a revert it
-	// is the canary's, whose pod is gone.
+	// is the one of a failing pod, which may be gone.
 	LastExit *ContainerExit `json:"last_exit,omitempty"`
 }
 

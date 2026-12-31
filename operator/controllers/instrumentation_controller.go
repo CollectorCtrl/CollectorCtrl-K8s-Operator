@@ -4,6 +4,7 @@
 package controllers
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -41,14 +42,16 @@ import (
 // that restarts too often early in its life, reverts its workload revision: the
 // revert is recorded in status (the webhook then skips that revision) and,
 // unless the profile says otherwise, the pod is evicted so its replacement
-// starts without the agent. Fully rolled out workloads are never reverted; a
-// failing one makes the profile not Ready.
+// starts without the agent. Full rollouts are guarded too, see guardRollout.
 type InstrumentationReconciler struct {
 	client.Client
 	// OperatorNamespace holds the default profile (default: POD_NAMESPACE).
 	OperatorNamespace string
 	// Now is overridable in tests.
 	Now func() time.Time
+	// tried is when a crashing pod of a reverted rollout was last replaced to
+	// see whether it runs without the agent. Only the reconcile loop uses it.
+	tried map[string]time.Time
 }
 
 const (
@@ -141,14 +144,20 @@ func (r *InstrumentationReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	unsettled := false
 	for i := range reverts {
 		rv := &reverts[i]
-		log.Info("canary reverted", "workload", rv.workload.Kind+"/"+rv.workload.Name, "namespace", rv.pod.Namespace, "pod", rv.pod.Name, "reason", rv.reason, "deletePod", profile.AutoRevertEnabled())
-		if profile.AutoRevertEnabled() {
+		what, remove := "canary reverted", profile.AutoRevertEnabled()
+		if rv.full {
+			what, remove = "failing pod of a reverted rollout", true
+		}
+		// Nothing would create a bare pod again.
+		remove = remove && metav1.GetControllerOf(&rv.pod) != nil
+		log.Info(what, "workload", rv.workload.Kind+"/"+rv.workload.Name, "namespace", rv.pod.Namespace, "pod", rv.pod.Name, "reason", rv.reason, "deletePod", remove)
+		if remove {
 			switch err := r.removePod(ctx, &rv.pod); {
 			case apierrors.IsTooManyRequests(err):
 				unsettled = true
-				log.Info("reverted canary pod is Ready and protected by a PodDisruptionBudget; trying again later", "namespace", rv.pod.Namespace, "pod", rv.pod.Name, "detail", err.Error())
+				log.Info("reverted pod is Ready and protected by a PodDisruptionBudget; trying again later", "namespace", rv.pod.Namespace, "pod", rv.pod.Name, "detail", err.Error())
 			case err != nil:
-				failed = append(failed, fmt.Errorf("remove reverted canary pod %s/%s: %w", rv.pod.Namespace, rv.pod.Name, err))
+				failed = append(failed, fmt.Errorf("remove reverted pod %s/%s: %w", rv.pod.Namespace, rv.pod.Name, err))
 			}
 		}
 	}
@@ -183,6 +192,7 @@ func (r *InstrumentationReconciler) removePod(ctx context.Context, pod *corev1.P
 
 type revert struct {
 	pod      corev1.Pod
+	full     bool // of a full rollout, not a canary
 	workload instrument.Workload
 	reason   string
 }
@@ -207,6 +217,7 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 	troubles, blocks := map[key]string{}, map[key]string{}
 	now := metav1.NewTime(r.now())
 	total := int32(0)
+	full := map[key][]*corev1.Pod{} // running pods of full rollouts
 	for i := range pods {
 		p := &pods[i]
 		canary := p.Annotations[v1.AnnotationInstrumentationMode] == v1.InstrumentModeCanary
@@ -249,10 +260,13 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 			reason := "pod " + p.Name + ": agent init container failed, so the application never ran"
 			switch {
 			case g.State == v1.WorkloadStateReverted:
-			case canary:
-				g.State, g.Reason, g.LastTransition, g.ProfileGeneration = v1.WorkloadStateReverted, "canary "+reason, &now, profile.Generation
+			case canary || (profile.RolloutRevertEnabled() && w.Kind != "Pod"):
+				if canary {
+					reason = "canary " + reason
+				}
+				g.State, g.Reason, g.LastTransition, g.ProfileGeneration = v1.WorkloadStateReverted, reason, &now, profile.Generation
 				g.LastExit = lastExit(p)
-				logf.FromContext(ctx).Info("canary reverted", "workload", w.Kind+"/"+w.Name, "namespace", p.Namespace, "pod", p.Name, "reason", g.Reason, "deletePod", false)
+				logf.FromContext(ctx).Info("reverted", "workload", w.Kind+"/"+w.Name, "namespace", p.Namespace, "pod", p.Name, "reason", g.Reason, "deletePod", false)
 			case troubles[k] == "":
 				g.Reason, troubles[k] = reason, reason
 			}
@@ -289,6 +303,9 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 				continue
 			}
 		}
+		if !canary {
+			full[k] = append(full[k], p)
+		}
 		if reason := agentWaiting(p, now.Time); reason != "" && blocks[k] == "" {
 			blocks[k] = "pod " + p.Name + reason
 			if g.Reason == "" {
@@ -302,6 +319,15 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 					g.Reason = reason
 				}
 			}
+		}
+	}
+	for k, running := range full {
+		remove, trouble := r.guardRollout(ctx, profile, groups[k], running, now)
+		for _, p := range remove {
+			reverts = append(reverts, revert{pod: *p, full: true, workload: instrument.OwnerOf(p), reason: groups[k].Reason})
+		}
+		if trouble != "" {
+			troubles[k] = trouble
 		}
 	}
 	// Keep reverted revisions that currently have no instrumented pod (the
@@ -342,6 +368,119 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 		return l
 	}
 	return out, reverts, lines(troubles), lines(blocks)
+}
+
+// notTheAgent ends the reason of a reverted rollout whose pods fail without the
+// agent as well.
+const notTheAgent = "; pods without the agent fail too, so the agent is probably not the cause"
+
+// guardRollout reverts a revision whose pods all get the agent when a fifth of
+// them or more fail with it. It returns the pods to replace, and what is wrong
+// when that does not help.
+//
+// A pod that the agent keeps from starting is the agent's fault, so all of them
+// are replaced at once. A crash can have other causes, and usually there are no
+// pods without the agent to compare with. One failing pod is therefore replaced
+// first; the others follow when it is Ready without the agent. When a pod of
+// the revision has long been Ready with the agent, crashes are not blamed on it.
+func (r *InstrumentationReconciler) guardRollout(ctx context.Context, profile *v1.Instrumentation, g *v1.InstrumentedWorkload, pods []*corev1.Pod, now metav1.Time) (remove []*corev1.Pod, trouble string) {
+	if !profile.RolloutRevertEnabled() || g.Kind == "Pod" {
+		return nil, ""
+	}
+	reverted, at := g.State == v1.WorkloadStateReverted, now.Time
+	if reverted && g.LastTransition != nil {
+		at = g.LastTransition.Time // who was on trial then stays on trial
+	}
+	var blocked, crashed []*corev1.Pod
+	blockedWhy, crashedWhy, proven := "", "", false
+	for _, p := range pods {
+		if why := agentInitFailing(p, profile.MaxRestartsOrDefault(), now.Time); why != "" {
+			blocked = append(blocked, p)
+			blockedWhy = cmp.Or(blockedWhy, podRole(p)+why)
+		} else if why, failing := r.canaryFailing(ctx, p, profile.MaxRestartsOrDefault(), at); failing {
+			crashed = append(crashed, p)
+			crashedWhy = cmp.Or(crashedWhy, why)
+		} else if podReady(p) && now.Sub(appStart(p)) >= canaryTrial {
+			proven = true
+		}
+	}
+	works, fails, settling := false, false, false
+	if len(crashed) > 0 {
+		works, fails, settling = r.withoutAgent(ctx, crashed[0], profile.MaxRestartsOrDefault(), now.Time)
+	}
+	appToBlame := fails && !works
+	if !reverted {
+		failing := len(blocked)
+		if !proven && !appToBlame {
+			failing += len(crashed)
+		}
+		if failing == 0 || failing*5 < len(pods) {
+			return nil, ""
+		}
+		g.State, g.LastTransition, g.ProfileGeneration = v1.WorkloadStateReverted, &now, profile.Generation
+		g.Reason = fmt.Sprintf("%d of %d pods failed with the agent; %s", failing, len(pods), cmp.Or(blockedWhy, crashedWhy))
+		// Of the pods the reason is about; they are replaced next.
+		if g.LastExit = lastExit(blocked...); len(blocked) == 0 {
+			g.LastExit = lastExit(crashed...)
+		}
+		logf.FromContext(ctx).Info("rollout reverted", "workload", g.Kind+"/"+g.Name, "namespace", g.Namespace, "revision", g.Revision, "reason", g.Reason)
+	}
+	g.Reason = strings.TrimSuffix(g.Reason, notTheAgent)
+	remove = blocked
+	id := g.Namespace + "/" + g.Kind + "/" + g.Name + "/" + g.Revision
+	switch {
+	case len(crashed) == 0:
+	case works:
+		// Those that serve between their crashes go one at a time.
+		for _, p := range crashed {
+			if !podReady(p) {
+				remove = append(remove, p)
+			} else if !settling {
+				remove, settling = append(remove, p), true
+			}
+		}
+	case fails:
+		g.Reason += notTheAgent
+		return remove, g.Reason
+	case !settling && len(blocked) == 0 && now.Sub(r.tried[id]) >= time.Minute:
+		// The cache may not have the replacement yet at the next pass, hence tried.
+		if r.tried == nil || len(r.tried) > 1024 {
+			r.tried = map[string]time.Time{}
+		}
+		r.tried[id] = now.Time
+		remove = append(remove, crashed[0])
+	}
+	return remove, ""
+}
+
+// withoutAgent says how the pods of p's revision without the agent fare: some
+// are Ready, some fail, or one is still starting or being replaced.
+func (r *InstrumentationReconciler) withoutAgent(ctx context.Context, p *corev1.Pod, maxRestarts int32, now time.Time) (works, fails, settling bool) {
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, client.InNamespace(p.Namespace), client.HasLabels{v1.LabelInstrumentJava}); err != nil {
+		return false, false, true
+	}
+	own := instrument.OwnerOf(p)
+	for i := range pods.Items {
+		s := &pods.Items[i]
+		if own.OwnerUID == "" || instrument.OwnerOf(s) != own {
+			continue
+		}
+		switch {
+		case s.DeletionTimestamp != nil:
+			settling = true
+		case s.Labels[v1.LabelInstrumented] != "":
+		case podReady(s):
+			works = true
+		case slices.ContainsFunc(s.Status.ContainerStatuses, func(cs corev1.ContainerStatus) bool {
+			return cs.RestartCount >= maxRestarts || crashLooping(cs, now)
+		}):
+			fails = true
+		default:
+			settling = true
+		}
+	}
+	return works, fails, settling
 }
 
 // splitReverts separates the reverted workloads. blame holds those where the
@@ -608,6 +747,13 @@ var createErrors = map[string]bool{
 	"CreateContainerConfigError": true, "CreateContainerError": true, "RunContainerError": true,
 }
 
+func podRole(p *corev1.Pod) string {
+	if p.Annotations[v1.AnnotationInstrumentationMode] == v1.InstrumentModeCanary {
+		return "canary pod " + p.Name
+	}
+	return "pod " + p.Name
+}
+
 // canaryFailing reports whether the agent is to blame for a canary pod's
 // trouble. at is the moment that decides whether the trial is over.
 //
@@ -618,16 +764,16 @@ var createErrors = map[string]bool{
 func (r *InstrumentationReconciler) canaryFailing(ctx context.Context, p *corev1.Pod, maxRestarts int32, at time.Time) (string, bool) {
 	now := r.now()
 	if reason := agentInitFailing(p, maxRestarts, now); reason != "" {
-		return "canary pod " + p.Name + reason, true
+		return podRole(p) + reason, true
 	}
 	if c := neverReady(p, now); c != "" && r.siblingsReady(ctx, p) {
-		return fmt.Sprintf("canary pod %s: container %s is not ready %s after its start with the agent, pods without the agent are", p.Name, c, readyDeadline), true
+		return fmt.Sprintf("%s: container %s is not ready %s after its start with the agent, pods without the agent are", podRole(p), c, readyDeadline), true
 	}
 	statuses := instrumentedStatuses(p)
 	for _, cs := range statuses {
 		// RestartCount 0: a container that ran before did start with the agent.
 		if w := cs.State.Waiting; w != nil && createErrors[w.Reason] && cs.RestartCount == 0 && now.Sub(appStart(p)) >= startErrorDeadline && r.siblingsReady(ctx, p) {
-			return fmt.Sprintf("canary pod %s: container %s cannot start with the agent (%s), pods without the agent run", p.Name, cs.Name, w.Reason), true
+			return fmt.Sprintf("%s: container %s cannot start with the agent (%s), pods without the agent run", podRole(p), cs.Name, w.Reason), true
 		}
 	}
 	if age := at.Sub(appStart(p)); age >= canaryTrial {
@@ -638,7 +784,7 @@ func (r *InstrumentationReconciler) canaryFailing(ctx context.Context, p *corev1
 			last := cs.LastTerminationState.Terminated
 			if cs.RestartCount >= maxRestarts && age < time.Duration(maxRestarts)*canaryTrial &&
 				last != nil && last.ExitCode != 0 && last.FinishedAt.Sub(last.StartedAt.Time) >= shortRun {
-				return fmt.Sprintf("canary pod %s: container %s failed and restarted %d times with the agent", p.Name, cs.Name, cs.RestartCount), true
+				return fmt.Sprintf("%s: container %s failed and restarted %d times with the agent", podRole(p), cs.Name, cs.RestartCount), true
 			}
 		}
 		return "", false
@@ -656,9 +802,9 @@ func (r *InstrumentationReconciler) canaryFailing(ctx context.Context, p *corev1
 	}
 	switch {
 	case restarts >= maxRestarts:
-		return fmt.Sprintf("canary pod %s restarted %d times with the agent", p.Name, restarts), true
+		return fmt.Sprintf("%s restarted %d times with the agent", podRole(p), restarts), true
 	case crash != "" && restarts > 0:
-		return fmt.Sprintf("canary pod %s: container %s is crash-looping with the agent", p.Name, crash), true
+		return fmt.Sprintf("%s: container %s is crash-looping with the agent", podRole(p), crash), true
 	}
 	return "", false
 }
