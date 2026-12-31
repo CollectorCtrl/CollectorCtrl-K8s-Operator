@@ -83,7 +83,10 @@ for every five pods one Deployment, three ReplicaSets and one 10 KB ConfigMap):
 
 Large ConfigMaps and many old ReplicaSets raise these numbers. Setting `GOMEMLIMIT` did not help: with 230 MiB the peak
 at 5,000 pods was still 457 MB. When the limit is too low, the pod shows `OOMKilled` and restarts in a loop;
-applications are not affected, but nothing is reported and new pods start without the agent.
+applications are not affected, but nothing is reported.
+
+The pods of the injector (auto-instrumentation) keep no ConfigMaps and only opted-in pods. With 10,000 generated
+ReplicaSets of 2 KB each, one used 150 MB. Their limit is `instrumentation.webhook.resources` (512 MiB).
 
 ## Private CA
 
@@ -135,8 +138,9 @@ enrollment token for its own credential. Credentials are stored on the volume mo
 
 - **Keep the volume.** The claim carries `helm.sh/resource-policy: keep`, so `helm uninstall` does not delete it.
   To reuse an existing claim, set `credentialStorage.existingClaim`.
-- **One replica.** The volume has one writer; the Deployment uses the `Recreate` strategy and `replicaCount` must
-  stay 1.
+- **One replica.** The volume has one writer; the observer's Deployment uses the `Recreate` strategy and `replicaCount`
+  must stay 1. The webhook for auto-instrumentation runs in its own pods and has
+  [several replicas](auto-instrumentation.md#availability).
 - **Lost the volume?** Stored credentials cannot be recreated. In CollectorCtrl, reset (or delete) the affected
   Kubernetes entries so they can enroll again, make sure the enrollment token has uses left, then restart the
   operator.
@@ -169,11 +173,24 @@ keeps the old 256 MiB memory limit. With an older Helm, or with GitOps, pass you
 (`-f values.yaml`).
 
 An upgrade that stops with a message about the chart or its values changes nothing: the running release stays as it is.
-After any other error, or when the new pod does not start (add `--wait` to be told), **the operator may be down**: it
-runs as a single pod that is stopped before the new one starts, so a refused or failing new pod leaves none. Your
-applications and collectors keep running, but nothing is reported, new pods start without the agent and failing
-canaries are not reverted. Look at `kubectl -n collectorctrl-operator get pods,events`, then go back with
+After any other error, or when the new pod does not start (add `--wait` to be told), **the operator may be down**: the
+part that reports to CollectorCtrl runs as a single pod that is stopped before the new one starts, so a refused or
+failing new pod leaves none. Your applications and collectors keep running, but nothing is reported. The webhook for
+auto-instrumentation keeps its old pods until new ones are ready. Look at `kubectl -n collectorctrl-operator get pods,events`, then go back with
 `helm rollback collectorctrl-operator -n collectorctrl-operator`. Credentials stay on their volume.
+
+### From 0.9.2
+
+- With `instrumentation.enabled=true`, a second Deployment `collectorctrl-operator-injector` with two pods takes over
+  the webhook and the canary watch. Check that a `ResourceQuota` on the operator's namespace leaves room for them
+  (requests 100m CPU and 256 MiB in total, limits 1 CPU and 1 GiB, and one more pod during upgrades).
+- During this one upgrade the webhook moves to the new pods. Pods created in these seconds can miss the agent, so do
+  not upgrade during a rollout of your applications. Later upgrades have no such gap.
+- A NetworkPolicy, log query or alert for the webhook or for reverts must now select
+  `app.kubernetes.io/name: collectorctrl-operator-injector`.
+- If you create service accounts yourself (`serviceAccount.create=false`), name one in
+  `instrumentation.webhook.serviceAccountName`; otherwise the observer's account gets the injector's permissions too.
+- With raw manifests, apply `deploy/rbac.yaml`, `deploy/webhook.yaml` and `deploy/deployment.yaml` together.
 
 ### From 0.9.1
 

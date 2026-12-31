@@ -12,7 +12,13 @@ metadata:
 spec:
   selector:
     matchLabels:
-      {{- include "collectorctrl-operator.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          - {{ include "collectorctrl-operator.name" . }}
+          - {{ get (include "collectorctrl-operator.injectorSelectorLabels" . | fromYaml) "app.kubernetes.io/name" }}
   endpoints:
     - port: metrics
       interval: {{ .Values.serviceMonitor.interval }}

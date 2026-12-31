@@ -38,13 +38,17 @@ There are three ways to configure the operator:
 | `image.tag` | `""` | Empty uses the chart `appVersion` |
 | `image.pullPolicy` | `IfNotPresent` | Use `Always` with `main` or `latest` |
 | `imagePullSecrets` | `[]` | Pull secrets for a private mirror |
-| `replicaCount` | `1` | Must stay 1 (single credential writer) |
-| `leaderElection.enabled` | `false` | Leave disabled; only adds a Lease and its RBAC |
+| `replicaCount` | `1` | Pods of the observer. Must stay 1 (single credential writer) |
+| `leaderElection.enabled` | `false` | For the observer. Leave disabled; only adds a Lease and its RBAC |
 | `resources` | 100m / 256Mi requests, 500m / 1Gi limits | Container resources. Memory follows the number of pods, ReplicaSets and ConfigMaps in the cluster ([sizing](installation.md#sizing)) |
 | `serviceMonitor.enabled` | `false` | Create a Prometheus Operator ServiceMonitor for `:8080/metrics` |
 | `serviceMonitor.interval`, `scrapeTimeout`, `labels` | `30s`, `10s`, `{}` | ServiceMonitor settings |
 | `podSecurityContext`, `securityContext` | non-root 65532, RuntimeDefault seccomp, no capabilities, read-only root | Hardened by default; see `values-openshift.yaml` for OpenShift |
-| `nodeSelector`, `tolerations`, `affinity` | empty | Scheduling |
+| `nodeSelector`, `tolerations` | empty | Scheduling of all pods |
+| `affinity`, `priorityClassName` | empty | Scheduling of the observer |
+| `instrumentation.webhook.replicas` | `2` | Pods that serve the webhook ([availability](auto-instrumentation.md#availability)) |
+| `instrumentation.webhook.resources` | 50m / 128Mi requests, 500m / 512Mi limits | Resources of each of them |
+| `instrumentation.webhook.affinity`, `priorityClassName`, `serviceAccountName` | empty | Scheduling and service account of the injector |
 | `serviceAccount.create`, `name`, `annotations` | `true`, generated, `{}` | Service account |
 
 The chart checks the `instrumentation` section against `values.schema.json`: an unknown key (including a misspelled
@@ -69,15 +73,17 @@ The chart sets these values. You only need them when you run the binary yourself
 | `READINESS` | `false` disables the readiness report |
 | `READINESS_INTERVAL` | Go duration, default `5m` (1 min to 1 h) |
 | `READINESS_EXCLUDE_NAMESPACES` | Comma-separated; empty means the Kubernetes system namespaces |
-| `INSTRUMENTATION` | `true` serves the Java auto-instrumentation webhook on `:9443` and runs the `Instrumentation` controller |
-| `WEBHOOK_SERVICE_NAME` | Service the API server calls (default `collectorctrl-operator-webhook`); the serving certificate is issued for it |
+| `INSTRUMENTATION` | `true` adds the state of auto-instrumentation to the readiness report. The webhook itself runs with `--mode=injector` |
+| `LEASE_NAME` | Injector: Lease of the canary watch (default `collectorctrl-operator-injector`) |
+| `WEBHOOK_SERVICE_NAME` | Injector: Service the API server calls (default `collectorctrl-operator-webhook`); the serving certificate is issued for it |
 | `WEBHOOK_CONFIGURATION_NAME` | The operator's `MutatingWebhookConfiguration` (default `collectorctrl-operator-java`), which receives the CA bundle |
 | `WEBHOOK_CERT_DIR` | Where the generated certificate is written (default `/tmp/k8s-webhook-server/serving-certs`) |
 | `WATCH_NAMESPACE` | Restrict watches to one namespace. Not supported together with `INSTRUMENTATION=true` |
 | `POD_NAMESPACE` | The operator's own namespace (set from the downward API) |
 
-Flags: `--metrics-bind-address` (default `:8080`), `--health-probe-bind-address` (default `:8081`, which serves
-`/healthz` and `/readyz`) and `--leader-elect`.
+Flags: `--mode` (`observer`, the default, or `injector`), `--metrics-bind-address` (default `:8080`), `--health-probe-bind-address` (default `:8081`, which serves
+`/healthz` and `/readyz`) and `--leader-elect` (observer; the injector always uses a Lease). The injector reads only
+`POD_NAMESPACE`, `LEASE_NAME` and the `WEBHOOK_*` variables, and serves the webhook on `:9443`.
 
 ## Opting a collector in
 

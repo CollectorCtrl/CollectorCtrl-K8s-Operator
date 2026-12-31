@@ -60,6 +60,36 @@ Create the name of the service account to use
 {{- end }}
 
 {{/*
+The injector: the Deployment that serves the pod webhook. Its name label differs
+from the observer's, whose Deployment selects by it.
+*/}}
+{{- define "collectorctrl-operator.injectorName" -}}
+{{- printf "%s-injector" (include "collectorctrl-operator.fullname" . | trunc 54 | trimSuffix "-") }}
+{{- end }}
+
+{{- define "collectorctrl-operator.injectorSelectorLabels" -}}
+app.kubernetes.io/name: {{ printf "%s-injector" (include "collectorctrl-operator.name" . | trunc 54 | trimSuffix "-") }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "collectorctrl-operator.injectorLabels" -}}
+helm.sh/chart: {{ include "collectorctrl-operator.chart" . }}
+{{ include "collectorctrl-operator.injectorSelectorLabels" . }}
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{- define "collectorctrl-operator.injectorServiceAccountName" -}}
+{{- if .Values.serviceAccount.create }}
+{{- default (include "collectorctrl-operator.injectorName" .) .Values.instrumentation.webhook.serviceAccountName }}
+{{- else }}
+{{- default (include "collectorctrl-operator.serviceAccountName" .) .Values.instrumentation.webhook.serviceAccountName }}
+{{- end }}
+{{- end }}
+
+{{/*
 Refuse values that would render an unsafe or broken auto-instrumentation setup.
 Included first in webhook.yaml, the template Helm renders first, so the user
 sees these messages instead of a nil pointer error.

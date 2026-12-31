@@ -4,6 +4,7 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -230,9 +232,19 @@ func TestWebhookSkipsWhenAnotherInjectorSelectsThePod(t *testing.T) {
 func TestGenerateCertificatesAndPublishCABundle(t *testing.T) {
 	dir := t.TempDir()
 	names := ServiceDNSNames("collectorctrl-operator-webhook", "collectorctrl-operator")
-	ca, err := GenerateCertificates(dir, names, 24*time.Hour)
+	ca, renewAt, err := Certificates(dir, names, 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if left := time.Until(renewAt); left < 15*time.Hour || left > 16*time.Hour {
+		t.Fatalf("renewed in %s, want two thirds of the validity", left)
+	}
+	// A restarted container uses the same certificate, another pod its own.
+	if again, _, err := Certificates(dir, names, 24*time.Hour); err != nil || !bytes.Equal(again, ca) {
+		t.Fatalf("certificate replaced on restart: %v", err)
+	}
+	if other, _, err := Certificates(t.TempDir(), names, 24*time.Hour); err != nil || bytes.Equal(other, ca) {
+		t.Fatalf("two pods share a CA: %v", err)
 	}
 	cert, err := tls.LoadX509KeyPair(filepath.Join(dir, CertFile), filepath.Join(dir, KeyFile))
 	if err != nil {
@@ -503,4 +515,158 @@ func TestSlowRegistrySkipsInTimeAndServesTheNextPod(t *testing.T) {
 		}
 	}
 	t.Fatalf("the image's flags are lost: %+v", out.Spec.Containers[0].Env)
+}
+
+func bundleOf(t *testing.T, c client.Client) []byte {
+	t.Helper()
+	got := &admissionv1.MutatingWebhookConfiguration{}
+	if err := c.Get(context.Background(), client.ObjectKey{Name: "hook"}, got); err != nil {
+		t.Fatal(err)
+	}
+	return got.Webhooks[0].ClientConfig.CABundle
+}
+
+func hookClient() client.Client {
+	return fake.NewClientBuilder().WithScheme(scheme()).WithObjects(&admissionv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "hook"}, Webhooks: []admissionv1.MutatingWebhook{{Name: "a"}}}).Build()
+}
+
+// Every webhook pod adds its CA, keeps the others and takes its own away.
+func TestPodsShareTheCABundle(t *testing.T) {
+	c := hookClient()
+	names := ServiceDNSNames("svc", "ns")
+	var pods []*CABundlePublisher
+	var stop []context.CancelFunc
+	var done []chan error
+	for range 3 {
+		ca, _, err := Certificates(t.TempDir(), names, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := &CABundlePublisher{Client: c, Name: "hook", CABundle: ca, Interval: 20 * time.Millisecond, Settle: time.Millisecond}
+		if p.Ready(nil) == nil {
+			t.Fatal("ready before the CA is published")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		ch := make(chan error, 1)
+		go func() { ch <- p.Start(ctx) }()
+		pods, stop, done = append(pods, p), append(stop, cancel), append(done, ch)
+	}
+	holds := func(want ...int) func() bool {
+		return func() bool {
+			b := bundleOf(t, c)
+			n := 0
+			for i, p := range pods {
+				if slices.Contains(want, i) != bytes.Contains(b, p.CABundle) {
+					return false
+				}
+				n++
+			}
+			return n == len(pods)
+		}
+	}
+	eventually(t, "three CAs", func() bool { return holds(0, 1, 2)() && pods[0].Ready(nil) == nil && pods[2].Ready(nil) == nil })
+	stop[1]()
+	<-done[1]
+	eventually(t, "the CA of the stopped pod is gone", holds(0, 2))
+	stop[0]()
+	stop[2]()
+	<-done[0]
+	<-done[2]
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if ok() {
+			return
+		}
+	}
+	t.Fatalf("not reached: %s", what)
+}
+
+// While a certificate is renewed, whatever is served must be trusted.
+func TestRenewalNeverServesAnUntrustedCertificate(t *testing.T) {
+	c, dir, names := hookClient(), t.TempDir(), ServiceDNSNames("svc", "ns")
+	ca, _, err := Certificates(dir, names, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &CABundlePublisher{Client: c, Name: "hook", CABundle: ca, Dir: dir, DNSNames: names, Validity: time.Hour, RenewAt: time.Now().Add(-time.Second)}
+	if _, err := p.Publish(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	trusted := func() {
+		t.Helper()
+		pair, err := tls.LoadX509KeyPair(filepath.Join(dir, CertFile), filepath.Join(dir, KeyFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := x509.NewCertPool()
+		pool.AppendCertsFromPEM(bundleOf(t, c))
+		if _, err := leaf.Verify(x509.VerifyOptions{DNSName: "svc.ns.svc", Roots: pool}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	steps := 0
+	if err := p.renew(context.Background(), func() bool { steps++; trusted(); return true }); err != nil {
+		t.Fatal(err)
+	}
+	trusted()
+	if b := bundleOf(t, c); steps < 2 || bytes.Contains(b, ca) || !bytes.Equal(b, p.CABundle) || time.Until(p.RenewAt) < 30*time.Minute {
+		t.Fatalf("not renewed: steps=%d, next %s", steps, p.RenewAt)
+	}
+}
+
+func TestMergeCAsDropsWhatIsOfNoUse(t *testing.T) {
+	names := ServiceDNSNames("svc", "ns")
+	mk := func(validity time.Duration) []byte {
+		c, err := newCertificates(names, validity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.ca
+	}
+	now, own, expired := time.Now(), mk(time.Hour), mk(-time.Minute)
+	got := mergeCAs(append([]byte("garbage\n"), expired...), own, nil, now)
+	if !bytes.Equal(got, own) {
+		t.Fatalf("%s", got)
+	}
+	bundle := own
+	for range maxCAs + 5 {
+		bundle = mergeCAs(bundle, mk(time.Hour), nil, now)
+	}
+	if n := bytes.Count(bundle, []byte("BEGIN")); n != maxCAs {
+		t.Fatalf("%d entries", n)
+	}
+	if again := mergeCAs(bundle, own, nil, now); !bytes.Contains(again, own) || bytes.Count(again, []byte("BEGIN")) != maxCAs {
+		t.Fatal("the pod's own CA must survive the limit")
+	}
+}
+
+// Another webhook pod admitted the canary and this one's cache lags behind.
+func TestCanaryAdmittedByAnotherPodIsSeen(t *testing.T) {
+	h := injector(t, defaultProfile())
+	canary := optedInPod("canary")
+	first := h.Handle(context.Background(), request(t, canary))
+	if len(first.Patches) == 0 {
+		t.Fatal("no canary")
+	}
+	taken := optedInPod("canary")
+	taken.Name = "other"
+	taken.Labels[v1.LabelInstrumented] = "java"
+	w := instrument.OwnerOf(taken)
+	taken.Annotations = map[string]string{v1.AnnotationInstrumentationRevision: w.Revision}
+	live := fake.NewClientBuilder().WithScheme(scheme()).WithObjects(taken).Build()
+	if h.canaryTaken(context.Background(), taken.Namespace, w) {
+		t.Fatal("taken already")
+	}
+	h.APIReader = live
+	if !h.canaryTaken(context.Background(), taken.Namespace, w) {
+		t.Fatal("the canary the API server knows was not seen")
+	}
 }
