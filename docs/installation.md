@@ -23,7 +23,7 @@ kubectl -n collectorctrl-operator create secret generic collectorctrl-auth \
   --from-literal=enrollment-token=cce_YOUR_TOKEN
 
 helm upgrade --install collectorctrl-operator oci://ghcr.io/collectorctrl/charts/collectorctrl-operator \
-  --version 0.5.1 --namespace collectorctrl-operator \
+  --version 0.5.2 --namespace collectorctrl-operator \
   --set opamp.server=wss://collectorctrl.example.com:4320/v1/opamp \
   --set opamp.enrollmentSecret=collectorctrl-auth \
   --set clusterName=prod-eu
@@ -52,7 +52,7 @@ it.
 
 ### Image tags
 
-The chart uses the image tag that matches its `appVersion` (for example `0.9.1`). Release tags are immutable.
+The chart uses the image tag that matches its `appVersion` (for example `0.9.2`). Release tags are immutable.
 `main` and `latest` follow the main branch and are for testing only:
 
 ```bash
@@ -157,7 +157,7 @@ Helm does not upgrade CRDs, so apply them first, then upgrade the release:
 
 ```bash
 CHART=oci://ghcr.io/collectorctrl/charts/collectorctrl-operator
-VERSION=0.5.1   # the chart version to upgrade to
+VERSION=0.5.2   # the chart version to upgrade to
 helm show crds $CHART --version $VERSION | kubectl apply -f -
 helm upgrade collectorctrl-operator $CHART --version $VERSION \
   --namespace collectorctrl-operator --reset-then-reuse-values
@@ -174,6 +174,13 @@ runs as a single pod that is stopped before the new one starts, so a refused or 
 applications and collectors keep running, but nothing is reported, new pods start without the agent and failing
 canaries are not reverted. Look at `kubectl -n collectorctrl-operator get pods,events`, then go back with
 `helm rollback collectorctrl-operator -n collectorctrl-operator`. Credentials stay on their volume.
+
+### From 0.9.1
+
+- Apply the CRDs as shown above. With the old one the operator works, but `kubectl get instrumentations` lacks the new
+  columns, and changing a profile does not clear `AgentCannotStart` after a revert.
+- A profile whose agent cannot start is now `Ready=False`. Before, it stayed `True` until and after the revert. Alerts
+  on that condition may fire for a problem that was there already.
 
 ### From 0.9.0
 

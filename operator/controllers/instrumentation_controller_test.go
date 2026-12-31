@@ -13,6 +13,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -187,7 +188,7 @@ func TestRevertIsWrittenBeforePodDeletionAndStragglersAreReplaced(t *testing.T) 
 	if err := c.Create(context.Background(), ghost); err != nil {
 		t.Fatal(err)
 	}
-	if _, reverts, _ := r.rollUp(context.Background(), out, []corev1.Pod{*ghost}); len(reverts) != 1 {
+	if _, reverts, _, _ := r.rollUp(context.Background(), out, []corev1.Pod{*ghost}); len(reverts) != 1 {
 		t.Fatalf("reverted canary not flagged again: %+v", reverts)
 	}
 	if err := c.Delete(context.Background(), ghost); err != nil {
@@ -521,7 +522,8 @@ func TestFailingRolloutIsReported(t *testing.T) {
 			if w.State != v1.WorkloadStateRolled || !strings.Contains(w.Reason, pod.Name) || podGone(t, c, pod) {
 				t.Fatalf("%+v", w)
 			}
-			if cond.Status != metav1.ConditionFalse || cond.Reason != "PodsFailing" || !strings.Contains(cond.Message, "shop/Deployment/orders") {
+			reason := map[bool]string{true: "AgentCannotStart", false: "PodsFailing"}[name == "image pull"]
+			if cond.Status != metav1.ConditionFalse || cond.Reason != reason || !strings.Contains(cond.Message, "shop/Deployment/orders") {
 				t.Fatalf("%+v", cond)
 			}
 			// Healthy again: the reason goes away.
@@ -739,5 +741,125 @@ func TestInvalidProfileIsNotReady(t *testing.T) {
 	got := reconcileProfile(t, r, c)
 	if len(got.Status.Conditions) != 1 || got.Status.Conditions[0].Status != metav1.ConditionFalse || got.Status.Conditions[0].Reason != "InvalidProfile" {
 		t.Fatalf("conditions = %+v, want Ready=False InvalidProfile", got.Status.Conditions)
+	}
+}
+
+func condition(t *testing.T, p *v1.Instrumentation, kind string) metav1.Condition {
+	t.Helper()
+	if c := meta.FindStatusCondition(p.Status.Conditions, kind); c != nil {
+		return *c
+	}
+	return metav1.Condition{}
+}
+
+// An agent that cannot start is up to the profile: it is not Ready while the
+// canary waits, and stays so after the revert until something shows otherwise.
+func TestProfileIsNotReadyWhileTheAgentCannotStart(t *testing.T) {
+	canary := pendingPod("orders-abc12-c", "canary", "ImagePullBackOff", 1)
+	profile := testProfile()
+	profile.Generation = 1
+	r, c := profileFixture(t, profile, canary)
+	out := reconcileProfile(t, r, c)
+	if got := condition(t, out, "Ready"); got.Reason != "AgentCannotStart" || !strings.Contains(got.Message, "orders-abc12-c") || podGone(t, c, canary) {
+		t.Fatalf("waiting canary: %+v", got)
+	}
+	if w := out.Status.Workloads[0]; w.State != v1.WorkloadStateCanary || !strings.Contains(w.Reason, "ImagePullBackOff") {
+		t.Fatalf("%+v", w)
+	}
+
+	now := r.now()
+	r.Now = func() time.Time { return now.Add(3 * time.Minute) }
+	out = reconcileProfile(t, r, c)
+	since := condition(t, out, "Ready").LastTransitionTime
+	if !podGone(t, c, canary) || out.Status.Workloads[0].State != v1.WorkloadStateReverted {
+		t.Fatalf("not reverted: %+v", out.Status)
+	}
+	out = reconcileProfile(t, r, c) // the pod is gone
+	if got := condition(t, out, "Ready"); got.Reason != "AgentCannotStart" || !strings.Contains(got.Message, "shop/Deployment/orders") || !got.LastTransitionTime.Equal(&since) {
+		t.Fatalf("after the revert: %+v", got)
+	}
+
+	// Another workload starts the agent: the profile works.
+	started := instrumentedPod("cart-9-a", "all", 0)
+	started.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: instrument.InitContainerName,
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{FinishedAt: metav1.NewTime(r.now().Add(time.Minute))}}}}
+	if err := c.Create(context.Background(), started); err != nil {
+		t.Fatal(err)
+	}
+	if got := condition(t, reconcileProfile(t, r, c), "Ready"); got.Status != metav1.ConditionTrue {
+		t.Fatalf("the agent starts elsewhere: %+v", got)
+	}
+	if err := c.Delete(context.Background(), started); err != nil {
+		t.Fatal(err)
+	}
+
+	// So does a changed profile get the benefit of the doubt.
+	out = reconcileProfile(t, r, c)
+	if condition(t, out, "Ready").Status != metav1.ConditionFalse {
+		t.Fatal("still the same profile")
+	}
+	out.Generation = 2
+	if err := c.Update(context.Background(), out); err != nil {
+		t.Fatal(err)
+	}
+	if got := condition(t, reconcileProfile(t, r, c), "Ready"); got.Status != metav1.ConditionTrue {
+		t.Fatalf("changed profile: %+v", got)
+	}
+}
+
+// One crashing application does not make a shared profile look broken.
+func TestCrashingCanaryIsNamedButTheProfileStaysReady(t *testing.T) {
+	r, c := profileFixture(t, testProfile(), instrumentedPod("orders-abc12-c", "canary", 5))
+	reconcileProfile(t, r, c)
+	got := condition(t, reconcileProfile(t, r, c), "Ready")
+	if got.Status != metav1.ConditionTrue || !strings.Contains(got.Message, "reverted: shop/Deployment/orders") {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// A profile created in a namespace replaces the default one for what already
+// runs there, at the next restart. That must not come as a surprise.
+func TestProfileSaysWhatItTakesOver(t *testing.T) {
+	set := func(name string, annotations map[string]string) *appsv1.ReplicaSet {
+		rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "shop"}}
+		rs.Spec.Template.Annotations = annotations
+		return rs
+	}
+	pod := func(name, set string) *corev1.Pod {
+		p := instrumentedPod(name, "all", 0)
+		p.OwnerReferences[0].Name = set
+		return p
+	}
+	local := &v1.Instrumentation{ObjectMeta: metav1.ObjectMeta{Name: "team", Namespace: "shop"}, Spec: testProfile().Spec}
+	r, c := profileFixture(t, testProfile(), local,
+		set("orders-abc12", nil), pod("orders-abc12-a", "orders-abc12"), pod("orders-abc12-b", "orders-abc12"),
+		set("cart-abc12", map[string]string{v1.AnnotationInstrumentation: "collectorctrl-operator/default"}), pod("cart-abc12-a", "cart-abc12"))
+	r.OperatorNamespace = "collectorctrl-operator"
+	reconcile := func(ns, name string) *v1.Instrumentation {
+		t.Helper()
+		key := types.NamespacedName{Namespace: ns, Name: name}
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatal(err)
+		}
+		out := &v1.Instrumentation{}
+		if err := c.Get(context.Background(), key, out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	got := condition(t, reconcile("shop", "team"), v1.ConditionTakesOver)
+	if got.Status != metav1.ConditionTrue || !strings.Contains(got.Message, "shop/Deployment/orders (now collectorctrl-operator/default)") || strings.Contains(got.Message, "cart") || strings.Contains(got.Message, "more") {
+		t.Fatalf("%+v", got)
+	}
+	if got := condition(t, reconcile("collectorctrl-operator", "default"), v1.ConditionTakesOver); got.Type != "" {
+		t.Fatalf("the default profile takes over nothing: %+v", got)
+	}
+	// With a second profile in the namespace neither is meant.
+	if err := c.Create(context.Background(), &v1.Instrumentation{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "shop"}, Spec: testProfile().Spec}); err != nil {
+		t.Fatal(err)
+	}
+	if got := condition(t, reconcile("shop", "team"), v1.ConditionTakesOver); got.Type != "" {
+		t.Fatalf("%+v", got)
 	}
 }

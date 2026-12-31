@@ -47,6 +47,10 @@ const (
 	InstrumentModeCanary = "canary"
 )
 
+// ConditionTakesOver is on a profile that running workloads get at their next
+// restart in place of the one they run with.
+const ConditionTakesOver = "TakesOver"
+
 // Workload states in Instrumentation status.
 const (
 	WorkloadStateCanary   = "canary"
@@ -227,7 +231,8 @@ type InstrumentationStatus struct {
 	// rollout state. Reverted entries stop injection for that revision.
 	// +optional
 	Workloads []InstrumentedWorkload `json:"workloads,omitempty"`
-	// Conditions: Ready.
+	// Conditions: Ready, and TakesOver while running workloads would get this
+	// profile instead of their current one at the next restart.
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 	// ObservedGeneration is the spec generation the status reflects.
@@ -253,6 +258,9 @@ type InstrumentedWorkload struct {
 	// Reason explains a revert.
 	// +optional
 	Reason string `json:"reason,omitempty"`
+	// ProfileGeneration is the profile's generation when it was reverted.
+	// +optional
+	ProfileGeneration int64 `json:"profileGeneration,omitempty"`
 	// LastTransition is when the state last changed.
 	// +optional
 	LastTransition *metav1.Time `json:"lastTransition,omitempty"`
@@ -263,6 +271,8 @@ type InstrumentedWorkload struct {
 // +kubebuilder:resource:shortName=inst
 // +kubebuilder:printcolumn:name="Endpoint",type=string,JSONPath=`.spec.exporter.endpoint`
 // +kubebuilder:printcolumn:name="Pods",type=integer,JSONPath=`.status.podsInstrumented`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // Instrumentation is the Schema for the instrumentations API.

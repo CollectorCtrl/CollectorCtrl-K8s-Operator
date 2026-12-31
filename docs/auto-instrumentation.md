@@ -19,7 +19,7 @@ to new pods (nothing running is touched), and designed to fail towards "pod star
 
 ```bash
 helm upgrade --install collectorctrl-operator oci://ghcr.io/collectorctrl/charts/collectorctrl-operator \
-  --version 0.5.1 --namespace collectorctrl-operator --reset-then-reuse-values \
+  --version 0.5.2 --namespace collectorctrl-operator --reset-then-reuse-values \
   --set instrumentation.enabled=true \
   --set instrumentation.defaultProfile.create=true \
   --set instrumentation.defaultProfile.exporterEndpoint=http://otel-agent.observability:4318
@@ -229,9 +229,25 @@ without the agent. A revert does this:
   for as long as the reverted revision still exists and asks for the agent (its ReplicaSet with that pod template
   hash, or the StatefulSet or DaemonSet); it is dropped once the revision is gone.
 
-With `"true"` nothing is reverted. A failing pod shows in the workload's `reason` in the profile's status, and the
-profile's `Ready` condition becomes `False` with reason `PodsFailing`, or `PodsNotCreated` when the API server refuses
-the pods of a Deployment.
+With `"true"` nothing is reverted. A failing pod shows in the workload's `reason` in the profile's status.
+
+### What the profile's status says
+
+`kubectl get instrumentations -A` shows `Ready` and its reason; `describe` shows the message with the workload.
+
+| `Ready` | Reason | Meaning |
+| --- | --- | --- |
+| `False` | `InvalidProfile` | The profile has a value that would keep the pod or the agent from starting. No pod gets it |
+| `False` | `PodsNotCreated` | The API server refuses the pods of a Deployment |
+| `False` | `AgentCannotStart` | The agent's init container cannot start (reported after 30 seconds), or a canary was reverted because of it. This is up to the agent image or the cluster, so other workloads would meet it too. After a revert it stays until the profile is changed, the agent starts in another pod, or the reverted revision is gone |
+| `False` | `PodsFailing` | A pod that runs with the agent is failing |
+| `True` | `Active` | None of these. A canary that was reverted because the application failed is named in the message |
+
+A second condition, `TakesOver=True`, is there while running workloads would get this profile at their next restart
+instead of the one they run with. That happens when you create the first profile in a namespace whose workloads use
+`default`, or delete one. The message names them. To keep a workload on its profile, name it in the pod template with
+`collectorctrl.io/instrumentation`. The readiness report carries the same note for each workload. Jobs and pods
+without a controller are not checked.
 
 Two pods created in the same instant can both become canaries: the webhook reads the pod cache, which can lag a
 moment behind. Set `"true"` when the canary looks good; set the label to `"false"` (or remove it) and restart the
@@ -262,7 +278,7 @@ that exists. Use the label when you want to be certain.
 
 ```bash
 helm upgrade collectorctrl-operator oci://ghcr.io/collectorctrl/charts/collectorctrl-operator \
-  --version 0.5.1 --namespace collectorctrl-operator --reset-then-reuse-values \
+  --version 0.5.2 --namespace collectorctrl-operator --reset-then-reuse-values \
   --set instrumentation.enabled=false
 
 # Pods that still carry the agent, and the workload each belongs to

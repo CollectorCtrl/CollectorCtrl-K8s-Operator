@@ -71,7 +71,7 @@ func optedInPod(label string) *corev1.Pod {
 }
 
 func defaultProfile() *v1.Instrumentation {
-	return &v1.Instrumentation{ObjectMeta: metav1.ObjectMeta{Name: DefaultProfileName, Namespace: "collectorctrl-operator"},
+	return &v1.Instrumentation{ObjectMeta: metav1.ObjectMeta{Name: instrument.DefaultProfileName, Namespace: "collectorctrl-operator"},
 		Spec: v1.InstrumentationSpec{Exporter: v1.ExporterSpec{Endpoint: "http://gw:4318"}}}
 }
 

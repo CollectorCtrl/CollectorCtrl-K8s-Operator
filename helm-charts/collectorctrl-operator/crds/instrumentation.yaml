@@ -305,6 +305,9 @@ spec:
                         type: integer
                       reason:
                         type: string
+                      profileGeneration:
+                        type: integer
+                        format: int64
                       lastTransition:
                         type: string
                         format: date-time
@@ -339,6 +342,12 @@ spec:
         - name: Pods
           type: integer
           jsonPath: .status.podsInstrumented
+        - name: Ready
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Ready")].status
+        - name: Reason
+          type: string
+          jsonPath: .status.conditions[?(@.type=="Ready")].reason
         - name: Age
           type: date
           jsonPath: .metadata.creationTimestamp

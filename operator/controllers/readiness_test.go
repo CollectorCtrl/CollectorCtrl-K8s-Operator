@@ -380,3 +380,26 @@ func TestSwitchToAnotherVendorIsNoConflict(t *testing.T) {
 		t.Errorf("no other agent: pod %s verdict %s", w.Pod, w.Verdict)
 	}
 }
+
+func TestReportSaysWhenTheNextRestartChangesTheProfile(t *testing.T) {
+	const now, next = "collectorctrl-operator/default", "shop/team"
+	st := func(state, reason string) *opamp.InstrumentationState {
+		return &opamp.InstrumentationState{Requested: "all", State: state, Pods: 1, Profile: now, Reason: reason}
+	}
+	for name, c := range map[string]struct {
+		st   *opamp.InstrumentationState
+		next string
+		want string
+	}{
+		"rolled out": {st("rolled-out", ""), next, "pods that restart get the profile shop/team instead of collectorctrl-operator/default"},
+		"canary":     {st("canary", "1 of 3 running pods carry the agent"), next, "1 of 3 running pods carry the agent; pods that restart get the profile shop/team instead of collectorctrl-operator/default"},
+		"same":       {st("rolled-out", ""), now, ""},
+		"reverted":   {st("reverted", "x"), next, "x"},
+	} {
+		noteNextProfile(c.st, c.next)
+		if c.st.Reason != c.want {
+			t.Errorf("%s: %q", name, c.st.Reason)
+		}
+	}
+	noteNextProfile(nil, next)
+}
