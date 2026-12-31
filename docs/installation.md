@@ -181,6 +181,8 @@ auto-instrumentation keeps its old pods until new ones are ready. Look at `kubec
 
 ### From 0.9.2
 
+- Apply the CRDs as shown above. With the old one the operator works, but a reverted workload lacks `lastExit`, how
+  its failing pod ended.
 - With `instrumentation.enabled=true`, a second Deployment `collectorctrl-operator-injector` with two pods takes over
   the webhook and the canary watch. Check that a `ResourceQuota` on the operator's namespace leaves room for them
   (requests 100m CPU and 256 MiB in total, limits 1 CPU and 1 GiB, and one more pod during upgrades).

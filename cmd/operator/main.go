@@ -247,6 +247,11 @@ func newObserver(o options) (ctrl.Manager, error) {
 		observer.OperatorNamespace = os.Getenv("POD_NAMESPACE")
 		observer.ReadinessExclude = readinessExclusions(os.Getenv("READINESS_EXCLUDE_NAMESPACES"), os.Getenv("POD_NAMESPACE"))
 		observer.InstrumentationEnabled = os.Getenv("INSTRUMENTATION") == "true"
+		observer.Version = version
+		var rejected []string
+		if observer.NamespaceLabels, rejected = controllers.NamespaceLabelKeys(os.Getenv("READINESS_NAMESPACE_LABELS")); len(rejected) > 0 {
+			setupLog.Info("ignoring entries of READINESS_NAMESPACE_LABELS: not a label key, or more than 10", "entries", rejected)
+		}
 		if err := mgr.Add(observer); err != nil {
 			return nil, err
 		}

@@ -6,6 +6,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -15,9 +16,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/collectorctrl/collectorctrl/internal/instrument"
+	"github.com/collectorctrl/collectorctrl/internal/otelconfig"
 	"github.com/collectorctrl/collectorctrl/internal/readiness"
 	v1 "github.com/collectorctrl/collectorctrl/operator/api/v1alpha1"
 	"github.com/collectorctrl/collectorctrl/pkg/opamp"
@@ -66,10 +69,14 @@ func (o *ClusterObserver) Readiness(ctx context.Context) (opamp.InstrumentationR
 		return rep, err
 	}
 	var profiles []v1.Instrumentation
+	rep.AutoInstrumentation = &opamp.AutoInstrumentation{Enabled: o.InstrumentationEnabled}
 	if o.InstrumentationEnabled {
 		var list v1.InstrumentationList
 		if err := r.List(ctx, &list); err == nil {
 			profiles = list.Items
+			rep.AutoInstrumentation.ProfilesChecked = true
+			rep.AutoInstrumentation.ProfileCount = len(profiles)
+			rep.AutoInstrumentation.Profiles = profileStates(profiles, o.OperatorNamespace)
 		}
 	}
 	excluded := map[string]bool{}
@@ -117,6 +124,7 @@ func (o *ClusterObserver) Readiness(ctx context.Context) (opamp.InstrumentationR
 			if rep.InjectorsChecked {
 				noteMissed(w.Instrumentation, tmpl.Labels, pods, readiness.OwnInjector(rep.Injectors), nsLabels[ns])
 			}
+			addEvidence(w.Instrumentation, pods, profiles, ns, kind, obj.GetName())
 			noteNextProfile(w.Instrumentation, instrument.ProfileFor(tmpl.Annotations, ns, o.OperatorNamespace, profiles))
 			notePartialCoverage(containers, w.Instrumentation)
 		}
@@ -160,7 +168,119 @@ func (o *ClusterObserver) Readiness(ctx context.Context) (opamp.InstrumentationR
 	if len(rep.Workloads) > maxReadinessWorkloads {
 		rep.Workloads, rep.Truncated = rep.Workloads[:maxReadinessWorkloads], true
 	}
+	for _, w := range rep.Workloads {
+		for _, key := range o.NamespaceLabels {
+			value, ok := nsLabels[w.Namespace][key]
+			if !ok {
+				continue
+			}
+			if rep.NamespaceLabels == nil {
+				rep.NamespaceLabels = map[string]map[string]string{}
+			}
+			if rep.NamespaceLabels[w.Namespace] == nil {
+				rep.NamespaceLabels[w.Namespace] = map[string]string{}
+			}
+			rep.NamespaceLabels[w.Namespace][key] = value
+		}
+	}
 	return rep, nil
+}
+
+// maxNamespaceLabels bounds what every namespace adds to the report.
+const maxNamespaceLabels = 10
+
+// NamespaceLabelKeys reads the comma-separated label keys to send with each
+// namespace. rejected holds those that are no label key or are too many.
+func NamespaceLabelKeys(configured string) (keys, rejected []string) {
+	for _, key := range strings.Split(configured, ",") {
+		key = strings.TrimSpace(key)
+		switch {
+		case key == "" || slices.Contains(keys, key):
+		case len(validation.IsQualifiedName(key)) > 0 || len(keys) == maxNamespaceLabels:
+			rejected = append(rejected, key)
+		default:
+			keys = append(keys, key)
+		}
+	}
+	return keys, rejected
+}
+
+// profileStates lists the profiles with the conditions of their status. Of the
+// endpoint only scheme, host and port leave the cluster.
+func profileStates(profiles []v1.Instrumentation, operatorNamespace string) []opamp.InstrumentationProfile {
+	out := make([]opamp.InstrumentationProfile, 0, len(profiles))
+	for i := range profiles {
+		p := &profiles[i]
+		s := opamp.InstrumentationProfile{Namespace: p.Namespace, Name: p.Name, Default: p.Namespace == operatorNamespace && p.Name == instrument.DefaultProfileName,
+			Endpoint: otelconfig.PublicEndpoint(p.Spec.Exporter.Endpoint), Protocol: p.Spec.Exporter.Protocol,
+			MaxRestarts: int(p.MaxRestartsOrDefault()), AutoRevert: p.AutoRevertEnabled(), RolloutAutoRevert: p.RolloutRevertEnabled(), Pods: int(p.Status.PodsInstrumented)}
+		if s.Protocol == "" {
+			s.Protocol = "http/protobuf"
+		}
+		// A status about an earlier version of the profile says nothing about this one.
+		if p.Status.ObservedGeneration == p.Generation {
+			for _, c := range p.Status.Conditions {
+				s.Conditions = append(s.Conditions, opamp.ProfileCondition{Type: c.Type, Status: string(c.Status), Reason: c.Reason, Message: c.Message, Since: utc(&c.LastTransitionTime)})
+			}
+		}
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Namespace+"/"+out[i].Name < out[j].Namespace+"/"+out[j].Name })
+	return out
+}
+
+// addEvidence says since when the state holds and how the pods with the agent
+// do: what a person needs to promote a canary, or to find out why it failed.
+func addEvidence(st *opamp.InstrumentationState, pods []corev1.Pod, profiles []v1.Instrumentation, ns, kind, name string) {
+	if st == nil {
+		return
+	}
+	with, without := splitRunning(pods)
+	var agents []*corev1.Pod
+	for i := range with {
+		p := &with[i]
+		agents = append(agents, p)
+		if podReady(p) {
+			st.ReadyPods++
+		}
+		for _, cs := range instrumentedStatuses(p) {
+			st.Restarts += int(cs.RestartCount)
+		}
+	}
+	// The state is about the pods with the agent; a reverted one about the newest pod.
+	subject := newest(with)
+	if subject == nil || st.State == v1.WorkloadStateReverted {
+		subject = newest(append(append([]corev1.Pod(nil), with...), without...))
+	}
+	if subject != nil {
+		st.Revision = instrument.OwnerOf(subject).Revision
+	}
+	exit := lastExit(agents...)
+	for i := range profiles {
+		if profiles[i].Namespace+"/"+profiles[i].Name != st.Profile {
+			continue
+		}
+		for _, w := range profiles[i].Status.Workloads {
+			if w.Namespace == ns && w.Kind == kind && w.Name == name && w.Revision == st.Revision && w.State == st.State {
+				st.Since = utc(w.LastTransition)
+				if w.State == v1.WorkloadStateReverted {
+					exit = w.LastExit
+				}
+			}
+		}
+	}
+	if exit != nil {
+		st.LastExit = &opamp.ContainerExit{Container: exit.Container, Reason: exit.Reason, ExitCode: exit.ExitCode, FinishedAt: utc(exit.FinishedAt)}
+	}
+}
+
+// utc makes a report's content independent of the operator's time zone.
+func utc(t *metav1.Time) *time.Time {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+	u := t.UTC()
+	return &u
 }
 
 // podsByOwner indexes pods by their workload's UID (Deployment through its

@@ -311,6 +311,22 @@ spec:
                         type: integer
                       reason:
                         type: string
+                      lastExit:
+                        type: object
+                        required:
+                          - container
+                          - exitCode
+                        properties:
+                          container:
+                            type: string
+                          reason:
+                            type: string
+                          exitCode:
+                            type: integer
+                            format: int32
+                          finishedAt:
+                            type: string
+                            format: date-time
                       profileGeneration:
                         type: integer
                         format: int64

@@ -5,6 +5,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+A webhook that is always there, and what CollectorCtrl needs to show a rollout properly. Apply the CRDs when upgrading:
+with the old one, a reverted workload lacks how its pod ended. Servers that do not know the new report fields ignore them.
+
 ### Added
 - **Full rollouts are guarded, not only canaries.** When a fifth or more of the pods labelled `"true"` fail with the
   agent, the revision is reverted and the failing pods are replaced. If the application crashes without the agent too, the
@@ -18,6 +21,15 @@ All notable changes to this project are documented here. The format follows
   `docs/installation.md`.
 - `priorityClassName`, and `instrumentation.webhook.replicas`, `resources`, `affinity`, `priorityClassName` and
   `serviceAccountName`.
+- **The report says how a rollout goes.** For each opted-in workload: since when it is in its state, how many pods with
+  the agent are Ready, their restarts, and how a container with the agent last ended (reason and exit code).
+- **A revert keeps how the failing pod ended.** The pod is replaced, and with it goes the exit reason; the profile's
+  status now has it as `lastExit`. The termination message is not copied, because it can hold log lines.
+- **The report says whether auto-instrumentation is on**, and lists the profiles with their conditions, such as
+  `AgentCannotStart`. Before, only `kubectl` showed them.
+- **`readiness.namespaceLabels`** sends the namespace labels you name, such as `team`, to group applications by owner.
+  None is sent by default.
+- The cluster connection names the operator's version.
 
 ### Security
 - **The pod that connects to CollectorCtrl can no longer change anything in the cluster** except the status of its own
@@ -31,6 +43,8 @@ All notable changes to this project are documented here. The format follows
   without a word in an operator that ran longer.
 - A canary admitted a moment ago is now always seen, so two canaries are possible only for pods created at the same
   instant.
+- README and `docs/architecture.md` said the readiness report is sent every 5 minutes. Since 0.9.1 it is sent when it
+  changes, and at least every `readiness.interval`.
 
 ## [0.9.2] - 2026-12-31
 

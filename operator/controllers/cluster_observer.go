@@ -73,6 +73,10 @@ type ClusterObserver struct {
 	ReadinessEnabled  bool
 	ReadinessInterval time.Duration
 	ReadinessExclude  []string
+	// NamespaceLabels are the label keys sent with each namespace; none by default.
+	NamespaceLabels []string
+	// Version of this operator, sent with the connection's description.
+	Version string
 	// InstrumentationEnabled adds each workload's auto-instrumentation state
 	// to the readiness report (requires the Instrumentation CRD).
 	InstrumentationEnabled bool
@@ -164,6 +168,9 @@ func (o *ClusterObserver) ensureClient(ctx context.Context) (*opamp.Client, erro
 			"k8s.cluster.name": o.clusterName(), "k8s.cluster.id": r.ClusterID,
 			"collectorctrl.management.mode": "observe", "collectorctrl.k8s.role": "cluster-observer",
 		},
+	}
+	if o.Version != "" {
+		cfg.Labels["collectorctrl.operator.version"] = o.Version
 	}
 	if r.AuthMode == "legacy" {
 		cfg.LegacySecret = r.DefaultSecretKey

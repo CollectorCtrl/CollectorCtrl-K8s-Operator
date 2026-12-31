@@ -20,8 +20,9 @@ There are three ways to configure the operator:
 | `clusterName` | `""` | Display name in CollectorCtrl (defaults to the cluster ID) |
 | `clusterObserver.enabled` | `true` | One extra connection that lists collector-like workloads by image name, so the UI can suggest what to opt in |
 | `readiness.enabled` | `true` | Instrumentation readiness report on the cluster connection (needs `clusterObserver.enabled`). Adds `list` on namespaces and mutatingwebhookconfigurations to the ClusterRole |
-| `readiness.interval` | `5m` | How often the report is sent (1 min to 1 h) |
+| `readiness.interval` | `5m` | How long an unchanged report may go unsent (1 min to 1 h). A changed one is sent within a minute |
 | `readiness.excludeNamespaces` | `kube-system`, `kube-public`, `kube-node-lease` | Namespaces never scanned. The operator's own namespace is always skipped |
+| `readiness.namespaceLabels` | `[]` | Keys of namespace labels to send with the report, at most 10, e.g. `[team, cost-center]`, so that applications can be grouped by owner. Needs `rbac.clusterScoped` |
 | `instrumentation.enabled` | `false` | Java auto-instrumentation: pod webhook (`failurePolicy: Ignore`), `Instrumentation` controller and extra RBAC ([auto-instrumentation.md](auto-instrumentation.md#permissions)). Needs `rbac.clusterScoped=true` |
 | `instrumentation.defaultProfile.create` | `false` | Create the `default` `Instrumentation` in the release namespace |
 | `instrumentation.defaultProfile.exporterEndpoint` | `""` | OTLP endpoint for the default profile, `http://` or `https://` also with protocol `grpc`. Required when it is created |
@@ -73,6 +74,7 @@ The chart sets these values. You only need them when you run the binary yourself
 | `READINESS` | `false` disables the readiness report |
 | `READINESS_INTERVAL` | Go duration, default `5m` (1 min to 1 h) |
 | `READINESS_EXCLUDE_NAMESPACES` | Comma-separated; empty means the Kubernetes system namespaces |
+| `READINESS_NAMESPACE_LABELS` | Comma-separated label keys; empty sends none |
 | `INSTRUMENTATION` | `true` adds the state of auto-instrumentation to the readiness report. The webhook itself runs with `--mode=injector` |
 | `LEASE_NAME` | Injector: Lease of the canary watch (default `collectorctrl-operator-injector`) |
 | `WEBHOOK_SERVICE_NAME` | Injector: Service the API server calls (default `collectorctrl-operator-webhook`); the serving certificate is issued for it |
@@ -245,7 +247,8 @@ status:                                               # written by the operator
   workloads:
     - {namespace: shop, kind: Deployment, name: orders, revision: 7d9f8, mode: canary, state: canary, pods: 1}
     - {namespace: shop, kind: Deployment, name: legacy, revision: 5c1a2, mode: canary, state: reverted, pods: 0,
-       reason: "canary pod legacy-5c1a2-x restarted 3 times with the agent"}
+       reason: "canary pod legacy-5c1a2-x restarted 3 times with the agent",
+       lastExit: {container: app, reason: OOMKilled, exitCode: 137, finishedAt: "2026-12-31T10:04:00Z"}}
   conditions:
     - {type: Ready, status: "True", reason: Active}  # "False" with PodsFailing or PodsNotCreated
 ```

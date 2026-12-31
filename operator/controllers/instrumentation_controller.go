@@ -17,6 +17,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -239,7 +240,7 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 			if prev, ok := previous[k]; ok {
 				g.State, g.LastTransition = prev.State, prev.LastTransition
 				if prev.State == v1.WorkloadStateReverted {
-					g.Reason, g.ProfileGeneration = prev.Reason, prev.ProfileGeneration
+					g.Reason, g.LastExit, g.ProfileGeneration = prev.Reason, prev.LastExit, prev.ProfileGeneration
 				}
 			}
 			groups[k] = g
@@ -264,6 +265,7 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 					reason = "canary " + reason
 				}
 				g.State, g.Reason, g.LastTransition, g.ProfileGeneration = v1.WorkloadStateReverted, reason, &now, profile.Generation
+				g.LastExit = lastExit(p)
 				logf.FromContext(ctx).Info("reverted", "workload", w.Kind+"/"+w.Name, "namespace", p.Namespace, "pod", p.Name, "reason", g.Reason, "deletePod", false)
 			case troubles[k] == "":
 				g.Reason, troubles[k] = reason, reason
@@ -295,6 +297,7 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 		if canary {
 			if reason, failing := r.canaryFailing(ctx, p, profile.MaxRestartsOrDefault(), now.Time); failing {
 				g.State, g.Reason, g.LastTransition, g.ProfileGeneration = v1.WorkloadStateReverted, reason, &now, profile.Generation
+				g.LastExit = lastExit(p) // the pod goes, and this with it
 				reverts = append(reverts, revert{pod: *p, workload: w, reason: reason})
 				troubles[k] = reason
 				continue
@@ -416,6 +419,10 @@ func (r *InstrumentationReconciler) guardRollout(ctx context.Context, profile *v
 		}
 		g.State, g.LastTransition, g.ProfileGeneration = v1.WorkloadStateReverted, &now, profile.Generation
 		g.Reason = fmt.Sprintf("%d of %d pods failed with the agent; %s", failing, len(pods), cmp.Or(blockedWhy, crashedWhy))
+		// Of the pods the reason is about; they are replaced next.
+		if g.LastExit = lastExit(blocked...); len(blocked) == 0 {
+			g.LastExit = lastExit(crashed...)
+		}
 		logf.FromContext(ctx).Info("rollout reverted", "workload", g.Kind+"/"+g.Name, "namespace", g.Namespace, "revision", g.Revision, "reason", g.Reason)
 	}
 	g.Reason = strings.TrimSuffix(g.Reason, notTheAgent)
@@ -984,6 +991,39 @@ func instrumentedStatuses(p *corev1.Pod) []corev1.ContainerStatus {
 	return out
 }
 
+// lastExit finds how a container with the agent, or the agent's own init
+// container, last ended in these pods; nil when none did. A completed run of
+// the init container is no news.
+func lastExit(pods ...*corev1.Pod) *v1.ContainerExit {
+	var out *v1.ContainerExit
+	var latestExit time.Time
+	look := func(name string, states ...corev1.ContainerState) {
+		for _, s := range states {
+			t := s.Terminated
+			if t == nil || (name == instrument.InitContainerName && t.ExitCode == 0) {
+				continue
+			}
+			if out == nil || t.FinishedAt.After(latestExit) {
+				out, latestExit = &v1.ContainerExit{Container: name, Reason: t.Reason, ExitCode: t.ExitCode}, t.FinishedAt.Time
+				if !t.FinishedAt.IsZero() { // the API server refuses a null time
+					out.FinishedAt = t.FinishedAt.DeepCopy()
+				}
+			}
+		}
+	}
+	for _, p := range pods {
+		for _, cs := range p.Status.InitContainerStatuses {
+			if cs.Name == instrument.InitContainerName {
+				look(cs.Name, cs.State, cs.LastTerminationState)
+			}
+		}
+		for _, cs := range instrumentedStatuses(p) {
+			look(cs.Name, cs.State, cs.LastTerminationState)
+		}
+	}
+	return out
+}
+
 func podStart(p *corev1.Pod) time.Time {
 	if p.Status.StartTime != nil {
 		return p.Status.StartTime.Time
@@ -1026,7 +1066,7 @@ func statusEqual(a, b v1.InstrumentationStatus) bool {
 	for i := range a.Workloads {
 		x, y := a.Workloads[i], b.Workloads[i]
 		x.LastTransition, y.LastTransition = nil, nil
-		if x != y {
+		if !apiequality.Semantic.DeepEqual(x, y) {
 			return false
 		}
 	}

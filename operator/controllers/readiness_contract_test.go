@@ -32,6 +32,11 @@ const (
 	srvWorkloads   = 2000
 	srvContainers  = 32
 	srvStack       = 253
+	srvProfiles    = 200
+	srvConditions  = 8
+	srvLabels      = 10
+	srvLabelKey    = 317 // prefix/name
+	srvLabelText   = 63
 )
 
 func srvSet(values ...string) map[string]bool {
@@ -53,6 +58,7 @@ var (
 	srvSeverities  = srvSet("blocker", "warning", "info")
 	srvKinds       = srvSet("DaemonSet", "Deployment", "StatefulSet")
 	srvStackSource = srvSet("", "annotation", "otel-operator", "helm-release", "argocd-app", "standalone")
+	srvStatus      = srvSet("True", "False", "Unknown")
 	srvCode        = regexp.MustCompile(`^[a-z_]{1,64}$`)
 )
 
@@ -92,11 +98,33 @@ func checkServerContract(t *testing.T, rep opamp.InstrumentationReadiness) {
 		bad(inj.Name != "" && srvVendors[inj.Vendor] && srvModes[inj.Mode], "injector %s", inj.Vendor)
 		texts("injector", srvItems, append([]string{inj.Name, inj.FailurePolicy}, inj.Webhooks...)...)
 	}
+	if ai := rep.AutoInstrumentation; ai != nil {
+		bad(len(ai.Profiles) <= srvProfiles && ai.ProfileCount >= len(ai.Profiles), "%d of %d profiles", len(ai.Profiles), ai.ProfileCount)
+		for _, p := range ai.Profiles {
+			bad(p.Namespace != "" && p.Name != "" && len(p.Conditions) <= srvConditions && p.Pods >= 0, "profile %+v", p)
+			texts("profile", 4, p.Namespace, p.Name, p.Endpoint, p.Protocol)
+			for _, c := range p.Conditions {
+				bad(c.Type != "" && srvStatus[c.Status] && oneLine(c.Message), "condition %+v", c)
+				texts("condition", 3, c.Type, c.Reason, c.Message)
+			}
+		}
+	}
+	for ns, labels := range rep.NamespaceLabels {
+		bad(ns != "" && len(labels) <= srvLabels, "labels of %q: %d", ns, len(labels))
+		for k, v := range labels {
+			bad(k != "" && len(k) <= srvLabelKey && len(v) <= srvLabelText, "label %s=%s", k, v)
+		}
+	}
 	for _, w := range rep.Workloads {
 		bad(w.Namespace != "" && w.Name != "" && srvKinds[w.Kind] && srvStackSource[w.StackSource] && srvVerdicts[w.Verdict], "workload %+v", w)
 		bad(len(w.Stack) <= srvStack && len(w.Containers) > 0 && len(w.Containers) <= srvContainers, "workload %s: stack %d, containers %d", w.Name, len(w.Stack), len(w.Containers))
 		texts("workload", 4, w.Namespace, w.Name, w.UID, w.Pod)
 		if in := w.Instrumentation; in != nil {
+			bad(in.ReadyPods >= 0 && in.Restarts >= 0 && in.Restarts <= 100000 && len(in.Revision) <= srvText, "evidence %+v", in)
+			if e := in.LastExit; e != nil {
+				bad(e.Container != "", "exit %+v", e)
+				texts("exit", 2, e.Container, e.Reason)
+			}
 			bad(srvStates[in.State] && srvRequests[in.Requested] && in.Pods >= 0 && in.Pods <= 100000 && oneLine(in.Reason), "instrumentation %+v", in)
 			texts("instrumentation", 2, in.Profile, in.Reason)
 		}
@@ -202,6 +230,11 @@ func TestReadinessContractWithAdversarialWorkloads(t *testing.T) {
 			Rules: []admissionv1.RuleWithOperations{{Operations: []admissionv1.OperationType{admissionv1.Create}, Rule: admissionv1.Rule{Resources: []string{"pods"}}}}})
 	}
 	objects = append(objects, hook)
+	for i := range 250 {
+		objects = append(objects, &v1.Instrumentation{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: fmt.Sprintf("ns%d", i)},
+			Spec:   v1.InstrumentationSpec{Exporter: v1.ExporterSpec{Endpoint: "http://gw:4318"}},
+			Status: v1.InstrumentationStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionFalse, Reason: "PodsNotCreated", Message: "line\nbreak " + long}}}})
+	}
 
 	o := readinessFixture(t, true, objects...)
 	o.InstrumentationEnabled = true
@@ -213,6 +246,9 @@ func TestReadinessContractWithAdversarialWorkloads(t *testing.T) {
 	rep = opamp.CleanReadiness(rep)
 	checkServerContract(t, rep)
 
+	if ai := rep.AutoInstrumentation; ai.ProfileCount != 250 || len(ai.Profiles) != srvProfiles {
+		t.Errorf("%d of %d profiles reported", len(ai.Profiles), ai.ProfileCount)
+	}
 	if len(rep.Workloads) != len(bad)+1 || rep.Truncated {
 		t.Fatalf("%d of %d workloads reported", len(rep.Workloads), len(bad)+1)
 	}
