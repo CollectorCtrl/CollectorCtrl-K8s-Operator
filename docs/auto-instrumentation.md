@@ -30,9 +30,8 @@ upgrade from 0.8, apply the CRDs first ([upgrading](installation.md#upgrading)).
 cluster-wide: the chart refuses this with `rbac.clusterScoped=false`.
 
 This installs the `Instrumentation` CRD (with the chart's other CRD), a `MutatingWebhookConfiguration` with
-`failurePolicy: Ignore`, a Service for the webhook, and a `default` profile in the release namespace. The operator
-generates its own serving certificate at every start and writes the CA into the webhook configuration (no
-cert-manager needed). Without Helm, apply `deploy/crd-instrumentation.yaml` and `deploy/webhook.yaml` and set
+`failurePolicy: Ignore`, a Service for the webhook, a `default` profile in the release namespace, and a second
+Deployment, the **injector** ([availability](#availability)). No cert-manager is needed. Without Helm, apply `deploy/crd-instrumentation.yaml` and `deploy/webhook.yaml` and set
 `INSTRUMENTATION=true` in the deployment (`INSTRUMENTATION=true ./deploy/deploy.sh` does both).
 
 ## Profiles
@@ -164,8 +163,25 @@ kubectl -n shop get pods -L collectorctrl.io/instrumented \
   -o custom-columns='NAME:.metadata.name,STATUS:.metadata.annotations.collectorctrl\.io/instrumentation-status,REASON:.metadata.annotations.collectorctrl\.io/instrumentation-reason'
 ```
 
-The webhook always answers *allowed*. If the operator is down or slow (5 s timeout), the API server skips it
+The webhook always answers *allowed*. If no injector answers within 5 seconds, the API server skips the webhook
 (`failurePolicy: Ignore`) and the pod starts without the agent.
+
+## Availability
+
+The webhook and the canary watch run in the Deployment `collectorctrl-operator-injector`, apart from the observer that
+reports to CollectorCtrl. An observer that is down or being upgraded does not affect them.
+
+- **Two pods by default** (`instrumentation.webhook.replicas`), spread over nodes and zones where possible. Upgrades
+  start a new pod before an old one stops, and a `PodDisruptionBudget` lets node drains take one pod at a time. A
+  stopping pod answers for another 10 seconds, until no node sends requests to it.
+- **One pod watches canaries**, chosen with a Lease. When it stops, another takes over at once; when it is lost
+  without warning, after about 15 seconds.
+- **Certificates.** Each pod makes its own CA and certificate, valid for 90 days, and replaces them after 60. Private
+  keys stay in the pod's memory. The webhook configuration trusts the CAs of all running pods, and a pod counts as
+  ready only after its CA is in there.
+- **What remains.** When a node fails without warning, requests may still go to its pod until Kubernetes notices, and
+  pods created in that time can miss the agent. They get it at their next restart. The same is true when all injector
+  pods are down.
 
 ## What can still stop a pod
 
@@ -250,8 +266,7 @@ instead of the one they run with. That happens when you create the first profile
 `collectorctrl.io/instrumentation`. The readiness report carries the same note for each workload. Jobs and pods
 without a controller are not checked.
 
-Two pods created in the same instant can both become canaries: the webhook reads the pod cache, which can lag a
-moment behind. Set `"true"` when the canary looks good; set the label to `"false"` (or remove it) and restart the
+Two pods created in the same instant can both become canaries. Set `"true"` when the canary looks good; set the label to `"false"` (or remove it) and restart the
 rollout to take the agent out again. Pods already carrying the agent are never modified in place.
 
 ```bash
@@ -304,11 +319,18 @@ To remove the operator altogether, continue with [Uninstall](installation.md#uni
 
 ## Permissions
 
-With `instrumentation.enabled=true` the ClusterRole gains: `get`/`list`/`watch` on `instrumentations`,
-`update`/`patch` on their status, `get`/`list` on namespaces (injector selectors), `create` on
-`pods/eviction` and `delete` on pods (auto revert only), `list` on all `mutatingwebhookconfigurations` and `get`/`update`/`patch` on the operator's own, plus `get` on
-the Secrets you list in `instrumentation.registryCredentialSecrets`. Nothing else changes: no write access to
-workloads, ConfigMaps or other Secrets. The kind end-to-end test checks exactly this set.
+With `instrumentation.enabled=true` the observer only gains `get`/`list`/`watch` on `instrumentations`. The injector has
+a service account of its own with:
+
+- `get`/`list`/`watch` on Deployments, StatefulSets, DaemonSets, ReplicaSets, pods and `instrumentations`, and `get` on
+  namespaces and ConfigMaps;
+- `patch` on the status of `instrumentations`;
+- `create` on `pods/eviction` and `delete` on pods (auto revert only);
+- `list` on all `mutatingwebhookconfigurations` and `get`/`update` on the operator's own;
+- `get` on the Secrets you list in `instrumentation.registryCredentialSecrets`;
+- in the operator's namespace: its Lease and events.
+
+Neither can write workloads, ConfigMaps or Secrets. The kind end-to-end test checks this.
 
 ## Limits
 

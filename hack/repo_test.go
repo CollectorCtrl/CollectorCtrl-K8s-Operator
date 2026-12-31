@@ -59,6 +59,8 @@ func TestChartRefusesUnsafeInstrumentationValues(t *testing.T) {
 		"misspelled section":      {"instrumention.enabled=true", "instrumention"},
 		"misspelled key":          {"instrumentation.enabld=true", "enabld"},
 		"not a boolean":           {"instrumentation.enabled=yes", "want boolean"},
+		"no webhook replicas":     {"instrumentation.enabled=true,instrumentation.webhook.replicas=0", "replicas"},
+		"two observers":           {"replicaCount=2", "instrumentation.webhook.replicas"},
 		"timeout too long":        {"instrumentation.webhook.timeoutSeconds=60", "timeoutSeconds"},
 		"endpoint without scheme": {profile + "instrumentation.defaultProfile.exporterEndpoint=otel:4318", "exporterEndpoint"},
 		// The Java agent does not start with it, and the CRD refuses it.
@@ -138,6 +140,94 @@ func clusterPermissions(t *testing.T, manifest string) map[string]bool {
 				for _, resource := range r.Resources {
 					for _, verb := range r.Verbs {
 						granted[strings.TrimSpace(verb+" "+group+"/"+resource+" "+strings.Join(r.ResourceNames, ","))] = true
+					}
+				}
+			}
+		}
+	}
+}
+
+// Pods that serve the webhook come and go without a gap, and the observer,
+// which holds the credentials, does not get the rights to change pods.
+func TestInjectorIsApartFromTheObserver(t *testing.T) {
+	type object struct {
+		Kind     string
+		Metadata struct{ Name string }
+		Spec     struct {
+			Replicas int
+			Strategy struct {
+				RollingUpdate struct {
+					MaxUnavailable *int `yaml:"maxUnavailable"`
+				} `yaml:"rollingUpdate"`
+			}
+			Selector struct {
+				MatchLabels map[string]string `yaml:"matchLabels"`
+			}
+			Template struct {
+				Metadata struct{ Labels map[string]string }
+				Spec     struct {
+					ServiceAccountName string `yaml:"serviceAccountName"`
+					Volumes            []map[string]any
+					Containers         []struct {
+						Env []struct{ Name string }
+					}
+				}
+			}
+		}
+		Rules []struct{ Resources, Verbs []string }
+	}
+	rendered, err := helmTemplate(t, "instrumentation.enabled=true,fullnameOverride=collectorctrl-operator")
+	if err != nil {
+		t.Fatal(rendered)
+	}
+	for name, manifest := range map[string]string{
+		"chart":   rendered,
+		"deploy/": read(t, "../deploy/rbac.yaml") + "\n---\n" + read(t, "../deploy/webhook.yaml") + "\n---\n" + read(t, "../deploy/deployment.yaml"),
+	} {
+		found := map[string]object{}
+		for dec := yaml.NewDecoder(strings.NewReader(manifest)); ; {
+			var o object
+			var node yaml.Node
+			if err := dec.Decode(&node); errors.Is(err, io.EOF) {
+				break
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			_ = node.Decode(&o) // other kinds have other shapes
+			found[o.Kind+"/"+o.Metadata.Name] = o
+		}
+		observer, injector := found["Deployment/collectorctrl-operator"].Spec, found["Deployment/collectorctrl-operator-injector"].Spec
+		if injector.Replicas < 2 || injector.Strategy.RollingUpdate.MaxUnavailable == nil || *injector.Strategy.RollingUpdate.MaxUnavailable != 0 {
+			t.Errorf("%s: the injector is not highly available: %+v", name, injector.Strategy)
+		}
+		if _, ok := found["PodDisruptionBudget/collectorctrl-operator-injector"]; !ok {
+			t.Errorf("%s: no disruption budget", name)
+		}
+		matches := true
+		for k, v := range observer.Selector.MatchLabels {
+			matches = matches && injector.Template.Metadata.Labels[k] == v
+		}
+		if matches || len(observer.Selector.MatchLabels) == 0 {
+			t.Errorf("%s: the observer selects the injector's pods", name)
+		}
+		for _, v := range injector.Template.Spec.Volumes {
+			if v["persistentVolumeClaim"] != nil || v["secret"] != nil {
+				t.Errorf("%s: the injector mounts credentials: %v", name, v)
+			}
+		}
+		for _, e := range injector.Template.Spec.Containers[0].Env {
+			if strings.HasPrefix(e.Name, "OPAMP") {
+				t.Errorf("%s: the injector gets %s", name, e.Name)
+			}
+		}
+		if injector.Template.Spec.ServiceAccountName == observer.Template.Spec.ServiceAccountName {
+			t.Errorf("%s: both use one service account", name)
+		}
+		for _, role := range []string{"ClusterRole/collectorctrl-operator", "ClusterRole/collectorctrl-operator-instrumentation"} {
+			for _, r := range found[role].Rules {
+				for _, verb := range r.Verbs {
+					if r.Resources[0] != "collectormonitors/status" && verb != "get" && verb != "list" && verb != "watch" {
+						t.Errorf("%s: the observer may %s %v", name, verb, r.Resources)
 					}
 				}
 			}

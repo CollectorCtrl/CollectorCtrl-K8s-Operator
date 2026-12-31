@@ -5,10 +5,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-What CollectorCtrl needs to show a rollout properly. Apply the CRDs when upgrading: with the old one, a reverted canary
+A webhook that is always there, and what CollectorCtrl needs to show a rollout properly. Apply the CRDs when upgrading: with the old one, a reverted canary
 lacks how it ended. Servers that do not know the new fields ignore them.
 
 ### Added
+- **The auto-instrumentation webhook is highly available.** It runs with the canary watch in its own Deployment,
+  `collectorctrl-operator-injector`, with two pods, a disruption budget and rolling upgrades. Before, new pods missed the
+  agent and failing canaries were not reverted whenever the single operator pod was away. See "From 0.9.2" in
+  `docs/installation.md`.
+- `priorityClassName`, and `instrumentation.webhook.replicas`, `resources`, `affinity`, `priorityClassName` and
+  `serviceAccountName`.
 - **The report says how a rollout goes.** For each opted-in workload: since when it is in its state, how many pods with
   the agent are Ready, their restarts, and how a container with the agent last ended (reason and exit code).
 - **A revert keeps how the canary ended.** The pod is removed, and with it the exit reason; the profile's status now
@@ -19,7 +25,17 @@ lacks how it ended. Servers that do not know the new fields ignore them.
   None is sent by default.
 - The cluster connection names the operator's version.
 
+### Security
+- **The pod that connects to CollectorCtrl can no longer change anything in the cluster** except the status of its own
+  `CollectorMonitor`s. Evicting canaries and updating the webhook configuration need the injector's service account,
+  and the injector has no CollectorCtrl credentials.
+- `leaderElection.enabled` no longer grants write access to every Lease in the cluster.
+
 ### Fixed
+- The webhook certificate is renewed before it expires. Before, it lasted one year and injection would have stopped
+  without a word in an operator that ran longer.
+- A canary admitted a moment ago is now always seen, so two canaries are possible only for pods created at the same
+  instant.
 - README and `docs/architecture.md` said the readiness report is sent every 5 minutes. Since 0.9.1 it is sent when it
   changes, and at least every `readiness.interval`.
 

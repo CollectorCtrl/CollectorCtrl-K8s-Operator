@@ -5,6 +5,8 @@ Start with the operator's logs and, for `CollectorMonitor` resources, their stat
 ```bash
 kubectl -n collectorctrl-operator get pods
 kubectl -n collectorctrl-operator logs deploy/collectorctrl-operator --tail=200
+# auto-instrumentation: webhook decisions and reverts
+kubectl -n collectorctrl-operator logs -l app.kubernetes.io/name=collectorctrl-operator-injector --prefix --tail=200
 kubectl get collectormonitors -A
 kubectl -n <namespace> describe collectormonitor <name>
 ```
@@ -75,7 +77,8 @@ kubectl -n collectorctrl-operator logs <pod> --previous
 - **`credential storage must be writable`.** The credential volume is read-only or not mounted.
 - **`invalid persisted credential…`, or identities rejected after reinstalling.** The credential volume was deleted,
   replaced or corrupted. Follow [Credentials and recovery](installation.md#credentials-and-recovery).
-- **Two operator pods running.** Only one replica is supported. Keep `replicaCount: 1`; the `Recreate` strategy stops
+- **Two observer pods running.** Only one replica of `collectorctrl-operator` is supported (the pods of
+  `collectorctrl-operator-injector` do not count). Keep `replicaCount: 1`; the `Recreate` strategy stops
   the old pod first.
 
 ## Topology looks wrong
@@ -105,7 +108,7 @@ Start with the pod: `kubectl get pod <name> -o jsonpath='{.metadata.annotations}
 
 | Symptom | Cause | What to do |
 | --- | --- | --- |
-| No `instrumentation-status` annotation at all | The webhook was not called: `instrumentation.enabled=false`, the label is not on the pod template (or not `true`/`canary`), the namespace is excluded, the operator was down or slow (`failurePolicy: Ignore`), or the CA bundle is not published yet | `kubectl get mutatingwebhookconfiguration collectorctrl-operator-java -o jsonpath='{.webhooks[0].clientConfig.caBundle}'` must be non-empty; check operator logs for `webhook CA bundle published`; recreate the pod |
+| No `instrumentation-status` annotation at all | The webhook was not called: `instrumentation.enabled=false`, the label is not on the pod template (or not `true`/`canary`), the namespace is excluded, no injector pod answered in time (`failurePolicy: Ignore`), or the CA bundle is not published yet | `kubectl get mutatingwebhookconfiguration collectorctrl-operator-java -o jsonpath='{.webhooks[0].clientConfig.caBundle}'` must be non-empty; `kubectl -n collectorctrl-operator get pods -l app.kubernetes.io/name=collectorctrl-operator-injector`; check their logs for `webhook CA bundle published`; recreate the pod |
 | `skipped` with `no_profile` | No `Instrumentation` in the namespace, none named, and no `default` in the operator namespace | Create one (`instrumentation.defaultProfile.create=true`) or annotate `collectorctrl.io/instrumentation` |
 | `skipped` with `profile_invalid` | The profile has a value that would keep the pod or the agent from starting, for example a `grpc://` endpoint or an unknown sampler. The reason names the field | Correct the profile (`http://` or `https://`, also with protocol `grpc`), then recreate the pod |
 | `skipped` with `agent_present` or `injector_present` | Another APM agent or injector already acts on this pod | Intended: remove the other agent first. The readiness report shows the same finding |

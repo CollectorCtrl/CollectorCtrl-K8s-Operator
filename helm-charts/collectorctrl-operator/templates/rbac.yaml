@@ -54,36 +54,11 @@ rules:
     verbs: ["list"]
 {{- end }}
 {{- if .Values.instrumentation.enabled }}
-  # Java auto-instrumentation: profiles and their status, namespace labels for
-  # injector selectors, and evicting a failing canary pod (autoRevert). Delete
-  # is for a pod that is not Ready and whose disruption budget refuses eviction.
+  # Profiles, for the auto-instrumentation state in the readiness report. The
+  # permissions to change pods belong to the injector (injector.yaml).
   - apiGroups: ["collectorctrl.io"]
     resources: ["instrumentations"]
     verbs: ["get", "list", "watch"]
-  - apiGroups: ["collectorctrl.io"]
-    resources: ["instrumentations/status"]
-    verbs: ["get", "update", "patch"]
-  - apiGroups: [""]
-    resources: ["namespaces"]
-    verbs: ["get", "list"]
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["delete"]
-  - apiGroups: [""]
-    resources: ["pods/eviction"]
-    verbs: ["create"]
-{{- if .Values.instrumentation.registryCredentialSecrets }}
-  - apiGroups: [""]
-    resources: ["secrets"]
-    resourceNames:
-      {{- toYaml .Values.instrumentation.registryCredentialSecrets | nindent 6 }}
-    verbs: ["get"]
-{{- end }}
-{{- end }}
-{{- if .Values.leaderElection.enabled }}
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    verbs: ["get", "list", "watch", "create", "update", "patch"]
 {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -129,32 +104,6 @@ rules:
   - apiGroups: ["collectorctrl.io"]
     resources: ["collectormonitors/status"]
     verbs: ["get", "update", "patch"]
-{{- if .Values.instrumentation.enabled }}
-  - apiGroups: ["collectorctrl.io"]
-    resources: ["instrumentations"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["collectorctrl.io"]
-    resources: ["instrumentations/status"]
-    verbs: ["get", "update", "patch"]
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["delete"]
-  - apiGroups: [""]
-    resources: ["pods/eviction"]
-    verbs: ["create"]
-{{- if .Values.instrumentation.registryCredentialSecrets }}
-  - apiGroups: [""]
-    resources: ["secrets"]
-    resourceNames:
-      {{- toYaml .Values.instrumentation.registryCredentialSecrets | nindent 6 }}
-    verbs: ["get"]
-{{- end }}
-{{- end }}
-{{- if .Values.leaderElection.enabled }}
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    verbs: ["get", "list", "watch", "create", "update", "patch"]
-{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -172,35 +121,38 @@ subjects:
     name: {{ include "collectorctrl-operator.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 {{- end }}
-{{- if .Values.instrumentation.enabled }}
+{{- if .Values.leaderElection.enabled }}
 ---
-# The webhook configuration is cluster-scoped: the operator writes its CA
-# bundle into exactly this one and lists all of them to see other injectors.
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
-  name: {{ include "collectorctrl-operator.fullname" . }}-webhook
+  name: {{ include "collectorctrl-operator.fullname" . }}-lease
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "collectorctrl-operator.labels" . | nindent 4 }}
 rules:
-  - apiGroups: ["admissionregistration.k8s.io"]
-    resources: ["mutatingwebhookconfigurations"]
-    verbs: ["list"]
-  - apiGroups: ["admissionregistration.k8s.io"]
-    resources: ["mutatingwebhookconfigurations"]
-    resourceNames: [{{ include "collectorctrl-operator.fullname" . }}-java]
-    verbs: ["get", "update", "patch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["collectorctrl.io"]
+    verbs: ["get", "update"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
+kind: RoleBinding
 metadata:
-  name: {{ include "collectorctrl-operator.fullname" . }}-webhook
+  name: {{ include "collectorctrl-operator.fullname" . }}-lease
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "collectorctrl-operator.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: {{ include "collectorctrl-operator.fullname" . }}-webhook
+  kind: Role
+  name: {{ include "collectorctrl-operator.fullname" . }}-lease
 subjects:
   - kind: ServiceAccount
     name: {{ include "collectorctrl-operator.serviceAccountName" . }}

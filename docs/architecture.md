@@ -23,7 +23,7 @@ inferred. For installation and settings see [installation.md](installation.md) a
 
 ```mermaid
 flowchart TB
-    subgraph mgr["Operator process (controller-runtime manager, 1 replica)"]
+    subgraph mgr["Observer (--mode=observer, 1 replica)"]
         direction TB
         cache[("Informer cache<br/>Deployments, DaemonSets, StatefulSets,<br/>ReplicaSets, Pods, ConfigMaps, Services,<br/>CollectorMonitors")]
         crc["CollectorMonitor reconciler<br/><i>explicit monitors</i>"]
@@ -55,6 +55,17 @@ flowchart TB
 | Cluster observer | `operator/controllers/cluster_observer.go` | Timer (60 s), leader only | Nothing |
 | Readiness scan | `operator/controllers/readiness.go`, `internal/readiness` | Cluster observer, every 60 s; sent on change and at least every `readiness.interval` (5 min) | Nothing |
 | OpAMP client | `pkg/opamp` | Reconcilers | Credentials on the credential volume |
+
+With `instrumentation.enabled=true` the same image also runs as the **injector** (`--mode=injector`, two replicas):
+
+| Component | Source | Runs on | Writes |
+| --- | --- | --- | --- |
+| Pod webhook | `operator/webhook/pod_webhook.go`, `internal/instrument` | Every replica | The pod under admission |
+| Certificates | `operator/webhook/certs.go` | Every replica, each with its own CA | CA bundle of the webhook configuration |
+| Instrumentation reconciler | `operator/controllers/instrumentation_controller.go` | The replica with the Lease | Profile `status`; evicts or deletes failing canary pods |
+
+The two are apart because the credential volume allows one observer only, while the webhook must always answer; and so
+that the process with a connection to the outside cannot change anything in the cluster.
 
 ## The observation pipeline
 

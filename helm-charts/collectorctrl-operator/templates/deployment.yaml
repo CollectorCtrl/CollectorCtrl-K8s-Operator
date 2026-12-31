@@ -2,7 +2,7 @@
 {{- fail "clusterID is required for namespace-scoped observation" }}
 {{- end }}
 {{- if ne (int .Values.replicaCount) 1 }}
-{{- fail "credential persistence currently requires replicaCount=1" }}
+{{- fail "replicaCount must be 1: the observer's credentials have one writer. The webhook has its own replicas (instrumentation.webhook.replicas)" }}
 {{- end }}
 {{- if not (has .Values.opamp.authMode (list "enroll" "legacy")) }}
 {{- fail "opamp.authMode must be enroll or legacy" }}
@@ -32,6 +32,9 @@ spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
       {{- end }}
       serviceAccountName: {{ include "collectorctrl-operator.serviceAccountName" . }}
       securityContext:
@@ -73,14 +76,6 @@ spec:
               value: {{ join "," .Values.readiness.namespaceLabels | quote }}
             - name: INSTRUMENTATION
               value: {{ ternary "true" "false" .Values.instrumentation.enabled | quote }}
-            {{- if .Values.instrumentation.enabled }}
-            - name: WEBHOOK_SERVICE_NAME
-              value: {{ include "collectorctrl-operator.fullname" . }}-webhook
-            - name: WEBHOOK_CONFIGURATION_NAME
-              value: {{ include "collectorctrl-operator.fullname" . }}-java
-            - name: WEBHOOK_CERT_DIR
-              value: /tmp/k8s-webhook-server/serving-certs
-            {{- end }}
             {{- if not .Values.rbac.clusterScoped }}
             - name: WATCH_NAMESPACE
               value: {{ .Release.Namespace | quote }}
@@ -111,10 +106,6 @@ spec:
           volumeMounts:
             - name: credentials
               mountPath: /var/lib/collectorctrl
-          {{- if .Values.instrumentation.enabled }}
-            - name: webhook-certs
-              mountPath: /tmp/k8s-webhook-server/serving-certs
-          {{- end }}
           {{- if .Values.opampCAConfigMap }}
             - name: opamp-ca
               mountPath: /etc/collectorctrl/ca
@@ -127,11 +118,6 @@ spec:
             - name: health
               containerPort: 8081
               protocol: TCP
-            {{- if .Values.instrumentation.enabled }}
-            - name: webhook
-              containerPort: 9443
-              protocol: TCP
-            {{- end }}
           livenessProbe:
             {{- toYaml .Values.livenessProbe | nindent 12 }}
           readinessProbe:
@@ -142,13 +128,6 @@ spec:
         - name: credentials
           persistentVolumeClaim:
             claimName: {{ .Values.credentialStorage.existingClaim | default (printf "%s-credentials" (include "collectorctrl-operator.fullname" .)) }}
-      {{- if .Values.instrumentation.enabled }}
-        # Serving certificate for the webhook, generated at start.
-        - name: webhook-certs
-          emptyDir:
-            medium: Memory
-            sizeLimit: 1Mi
-      {{- end }}
       {{- if .Values.opampCAConfigMap }}
         - name: opamp-ca
           configMap:

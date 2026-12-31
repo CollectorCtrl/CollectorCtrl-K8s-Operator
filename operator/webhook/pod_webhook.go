@@ -247,12 +247,17 @@ func (h *PodInjector) otherInjectors(ctx context.Context) ([]readiness.Injector,
 }
 
 // canaryTaken reports whether a non-terminating instrumented pod of the same
-// controller and revision already exists. Best effort: the cache may lag a
-// few hundred milliseconds behind, so two pods created at the same instant
-// can both become canaries.
+// controller and revision already exists. The cache lags a little behind, and
+// another webhook pod may have admitted the canary, so "no" is checked with
+// the API server. Two pods created at the same instant can still both become
+// canaries.
 func (h *PodInjector) canaryTaken(ctx context.Context, namespace string, w instrument.Workload) bool {
+	return canaryIn(ctx, h.Client, namespace, w) || (h.APIReader != nil && canaryIn(ctx, h.APIReader, namespace, w))
+}
+
+func canaryIn(ctx context.Context, reader client.Reader, namespace string, w instrument.Workload) bool {
 	var pods corev1.PodList
-	if err := h.Client.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{v1.LabelInstrumented: readiness.LangJava}); err != nil {
+	if err := reader.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabels{v1.LabelInstrumented: readiness.LangJava}); err != nil {
 		return false
 	}
 	for i := range pods.Items {
