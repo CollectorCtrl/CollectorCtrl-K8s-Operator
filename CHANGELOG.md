@@ -5,8 +5,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-A webhook that is always there, and what CollectorCtrl needs to show a rollout properly. Apply the CRDs when upgrading: with the old one, a reverted canary
-lacks how it ended. Servers that do not know the new fields ignore them.
+A webhook that is always there, and what CollectorCtrl needs to show a rollout properly. Apply the CRDs when upgrading:
+with the old one, a reverted canary lacks how it ended. Servers that do not know the new report fields ignore them.
 
 ### Added
 - **The auto-instrumentation webhook is highly available.** It runs with the canary watch in its own Deployment,
