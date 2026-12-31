@@ -1,10 +1,10 @@
 {{- include "collectorctrl-operator.validateInstrumentation" . }}
 {{- if .Values.instrumentation.enabled }}
-# Java auto-instrumentation: the API server calls the operator for every new
-# pod that carries collectorctrl.io/instrument-java. The operator generates its
-# own serving certificate at start and writes the CA into caBundle below, so
-# the field is left empty here on purpose. failurePolicy Ignore: if the
-# operator is down, pods start without the agent rather than not at all.
+# Java auto-instrumentation: the API server calls the injector for every new
+# pod that carries collectorctrl.io/instrument-java. Each injector pod makes its
+# own serving certificate and writes its CA into caBundle below, so the field is
+# left empty here on purpose. failurePolicy Ignore: if no injector answers, pods
+# start without the agent rather than not at all.
 apiVersion: v1
 kind: Service
 metadata:
@@ -15,7 +15,7 @@ metadata:
 spec:
   type: ClusterIP
   selector:
-    {{- include "collectorctrl-operator.selectorLabels" . | nindent 4 }}
+    {{- include "collectorctrl-operator.injectorSelectorLabels" . | nindent 4 }}
   ports:
     - name: webhook
       port: 443

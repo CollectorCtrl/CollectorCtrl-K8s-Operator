@@ -30,7 +30,7 @@ The operator has two modes. The default install **observes only**. Java auto-ins
 | --- | --- | --- |
 | **Changes in the cluster** | `status` of its own `CollectorMonitor` resources. Nothing else | Adds the OpenTelemetry Java agent to **new** pods labelled `collectorctrl.io/instrument-java`. **Evicts** a failing canary pod, or **deletes** it when it is not Ready and eviction fails (`canary.autoRevert`, on by default). Writes the `status` of `Instrumentation` profiles and the CA bundle in its own `MutatingWebhookConfiguration` |
 | **Never changes** | Collector workloads, application workloads, pods, ConfigMaps, Secrets | Deployments, StatefulSets, DaemonSets, ConfigMaps, Secrets, running pods (other than removing a failing canary) |
-| **Kubernetes permissions** | `get/list/watch` on Deployments, DaemonSets, StatefulSets, ReplicaSets, Pods, ConfigMaps, Services and `CollectorMonitor`s in all namespaces; `get` on the `kube-system` namespace; with readiness, `list` on namespaces and mutating webhook configurations | `get/list/watch` on `Instrumentation` profiles and `update/patch` on their status; `get/list` on namespaces; `delete` on pods and `create` on `pods/eviction`; `list` on all and `get/update/patch` on its own mutating webhook configuration |
+| **Kubernetes permissions** | `get/list/watch` on Deployments, DaemonSets, StatefulSets, ReplicaSets, Pods, ConfigMaps, Services and `CollectorMonitor`s in all namespaces; `get` on the `kube-system` namespace; with readiness, `list` on namespaces and mutating webhook configurations | The observer: `get/list/watch` on `Instrumentation` profiles. The injector, with its own service account: `get/list/watch` on workloads, pods and profiles; `get` on namespaces and ConfigMaps; `patch` on the status of profiles; `delete` on pods and `create` on `pods/eviction`; `list` on all and `get/update` on its own mutating webhook configuration; its Lease and events in its own namespace |
 | **Secrets** | None through the API, unless you name them in `rbac.authSecretNames`. The enrollment token reaches the pod as an environment variable | `get` on the registry credential Secrets you name in `instrumentation.registryCredentialSecrets`, in any namespace. None by default |
 | **Inbound network** | Metrics on `:8080` and health on `:8081`, without authentication | The admission webhook on `:9443` (TLS) |
 | **Outbound network** | Kubernetes API and the CollectorCtrl server | Image registries, only when a profile sets `registry.readImageConfig: true` |
@@ -76,13 +76,17 @@ Turn the readiness report off with `readiness.enabled=false`.
 - **Registry access.** With `registry.readImageConfig: true` the operator fetches the image configuration over HTTPS
   from the registry named in the pod's image, so a pod author chooses the host. Credentials are sent only for the
   registry they are configured for.
-- **What a compromised operator could do.** Kubernetes cannot limit `delete` and eviction of pods to canaries, nor `update` on the
-  webhook configuration to the CA bundle. An attacker with the operator's service account token could delete or evict pods in
+- **What a compromised operator could do.** The pod that talks to CollectorCtrl and holds its credentials can only read the
+  cluster. The injector pods hold no credentials and connect to nothing but the Kubernetes API and, if you allow it,
+  image registries; but Kubernetes cannot limit their `delete` and eviction of pods to canaries, nor `update` on the
+  webhook configuration to the CA bundle. An attacker with the injector's service account token could delete or evict pods in
   any namespace and point its webhook at another address. Protect the operator namespace like other cluster-wide
   controllers. Without the feature, none of these permissions is granted.
 - **The added init container** copies one file. It runs with the application's user, or 65532 when the pod must not
   run as root and names no user, and gets none of the application's other rights: no privileges, no capabilities, a
   read-only root filesystem.
+- **Webhook certificates.** Each injector pod makes its own CA and certificate. The private keys stay in its memory
+  and are never written to a Secret.
 - **Failure behaviour.** An operator that is down does not stop pods from starting (`failurePolicy: Ignore`). Other
   causes remain, such as an agent image that cannot be pulled:
   [what can still stop a pod](docs/auto-instrumentation.md#what-can-still-stop-a-pod).

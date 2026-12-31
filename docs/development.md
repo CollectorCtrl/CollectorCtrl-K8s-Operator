@@ -11,10 +11,10 @@
 
 | Path | Contents |
 | --- | --- |
-| `cmd/operator` | Entry point: flags, environment, manager setup |
+| `cmd/operator` | Entry point: flags, environment, setup of the two modes, `observer` and `injector` |
 | `operator/api/v1alpha1` | `CollectorMonitor` and `Instrumentation` types (hand-written CRDs in the chart's `crds/`, checked by `crd_test.go`) |
 | `operator/controllers` | Reconcilers (`collectormonitor_controller.go`, `label_controller.go`, `instrumentation_controller.go`), analysis (`insight.go`), cluster observer, readiness report |
-| `operator/webhook` | Pod-mutating admission webhook for Java auto-instrumentation, self-signed serving certificate, CA bundle publisher |
+| `operator/webhook` | Pod-mutating admission webhook for Java auto-instrumentation, per-pod serving certificate with renewal, shared CA bundle |
 | `internal/instrument` | Pure decision and mutation for Java agent injection |
 | `internal/readiness` | Instrumentation readiness inference (agents, injectors, launchers, languages, verdicts) |
 | `internal/registry` | OCI registry client that reads image configuration (`ENV`) without pulling layers |

@@ -12,9 +12,9 @@ What gets installed in the `collectorctrl-operator` namespace:
 | `crd.yaml` | The `CollectorMonitor` CRD (same as the chart's `crds/crd.yaml`) |
 | `rbac.yaml` | ServiceAccount plus read-only ClusterRole/Binding (includes `list` on namespaces and webhooks for the readiness report). No Secret access is needed |
 | `credentials-pvc.yaml` | Retained 128Mi claim for per-workload credentials |
-| `deployment.yaml` | One observer replica, `Recreate` strategy, enrollment auth. `INSTRUMENTATION` is `"false"` |
+| `deployment.yaml` | The observer: one replica, `Recreate` strategy, enrollment auth. `INSTRUMENTATION` is `"false"` |
 | `crd-instrumentation.yaml` | The `Instrumentation` CRD (same as the chart's `crds/instrumentation.yaml`) |
-| `webhook.yaml` | Optional: Service, `MutatingWebhookConfiguration` and extra RBAC for Java auto-instrumentation. Apply it and set `INSTRUMENTATION=true` (`INSTRUMENTATION=true ./deploy/deploy.sh`). Not together with `WATCH_NAMESPACE` |
+| `webhook.yaml` | Optional, for Java auto-instrumentation: the injector (two replicas) with its RBAC, Service, `PodDisruptionBudget` and `MutatingWebhookConfiguration`. Apply it and set `INSTRUMENTATION=true` (`INSTRUMENTATION=true ./deploy/deploy.sh`). Not together with `WATCH_NAMESPACE` |
 | `example-instrumentation.yaml` | A `default` auto-instrumentation profile to edit and apply |
 
 Image: `ghcr.io/collectorctrl/collectorctrl-k8s-operator/operator:0.9.2` (set in `deployment.yaml`).

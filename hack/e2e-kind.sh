@@ -20,6 +20,7 @@ IMAGE="${1:?usage: hack/e2e-kind.sh <image:tag>}"
 NS=collectorctrl-operator
 RELEASE=collectorctrl-operator
 SA="system:serviceaccount:${NS}:${RELEASE}"
+INJECTOR="${RELEASE}-injector"
 CHART="$(cd "$(dirname "$0")/.." && pwd)/helm-charts/collectorctrl-operator"
 # Chart 0.4.0 is release 0.8.0, the last one without instrumentation values.
 PREVIOUS_CHART="${PREVIOUS_CHART:-0.4.0}"
@@ -29,9 +30,12 @@ fail() {
   kubectl get pods -A -o wide >&2 || true
   kubectl get events -A --field-selector type=Warning --sort-by=.lastTimestamp 2>/dev/null | tail -30 >&2 || true
   kubectl -n "$NS" logs "deploy/${RELEASE}" --tail=200 >&2 || true
+  injector_logs 200 >&2 || true
   exit 1
 }
 step() { echo; echo "==> $*"; }
+# injector_logs [LINES] prints the logs of all injector pods.
+injector_logs() { kubectl -n "$NS" logs -l "app.kubernetes.io/name=${INJECTOR}" --prefix --tail="${1:--1}"; }
 # condition NAMESPACE PROFILE TYPE FIELD prints one field of a profile's condition.
 condition() { kubectl -n "$1" get instrumentation "$2" -o jsonpath="{.status.conditions[?(@.type==\"$3\")].$4}"; }
 # Pods named in the operator's "canary reverted" lines (stdin), each once: the
@@ -150,24 +154,35 @@ helm upgrade "$RELEASE" "$CHART" --namespace "$NS" --reset-then-reuse-values --w
   --set instrumentation.enabled=true --set instrumentation.defaultProfile.create=true \
   --set instrumentation.defaultProfile.exporterEndpoint=http://otel-gateway.observability:4318
 kubectl -n "$NS" rollout status "deploy/${RELEASE}" --timeout=120s || fail "operator did not become ready"
+kubectl -n "$NS" rollout status "deploy/${INJECTOR}" --timeout=120s || fail "injector did not become ready"
 [ "$(kubectl -n "$NS" get deploy "$RELEASE" -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="CLUSTER_NAME")].value}')" = "e2e" ] || fail "the upgrade lost clusterName"
 
 step "RBAC is exactly what the docs promise"
-can() { kubectl auth can-i --as="$SA" "$@" >/dev/null 2>&1; }
-for want in "list deployments.apps -A" "watch pods -A" "list configmaps -A" "list services -A" \
-  "list namespaces" "list mutatingwebhookconfigurations.admissionregistration.k8s.io" "get namespaces/kube-system" \
-  "list instrumentations.collectorctrl.io -A" "patch instrumentations.collectorctrl.io --subresource=status -A" "delete pods -A" \
-  "create pods --subresource=eviction -A" \
-  "update mutatingwebhookconfigurations.admissionregistration.k8s.io/${RELEASE}-java"; do
+can() { kubectl auth can-i --as="$1" "${@:2}" >/dev/null 2>&1; }
+OWN_WEBHOOK="mutatingwebhookconfigurations.admissionregistration.k8s.io/${RELEASE}-java"
+# allowed ACCOUNT PERMISSION... and denied ACCOUNT PERMISSION...
+allowed() { for p in "${@:2}"; do
   # shellcheck disable=SC2086
-  can $want || fail "missing permission: $want"
-done
-for deny in "get secrets -A" "list secrets -A" "update deployments.apps -A" "patch configmaps -A" \
-  "create pods -A" "update pods -A" "update mutatingwebhookconfigurations.admissionregistration.k8s.io/some-other-webhook" \
-  "create mutatingwebhookconfigurations.admissionregistration.k8s.io" "update instrumentations.collectorctrl.io -A" \
-  "update collectormonitors.collectorctrl.io -A"; do
+  can "$1" $p || fail "$1 lacks permission: $p"
+done; }
+denied() { for p in "${@:2}"; do
   # shellcheck disable=SC2086
-  if can $deny; then fail "unexpected permission: $deny"; fi
+  if can "$1" $p; then fail "$1 has unexpected permission: $p"; fi
+done; }
+allowed "$SA" "list deployments.apps -A" "watch pods -A" "list configmaps -A" "list services -A" "list namespaces" \
+  "list mutatingwebhookconfigurations.admissionregistration.k8s.io" "get namespaces/kube-system" "list instrumentations.collectorctrl.io -A"
+# The observer only reads, also with auto-instrumentation.
+denied "$SA" "delete pods -A" "create pods --subresource=eviction -A" "patch instrumentations.collectorctrl.io --subresource=status -A" "update $OWN_WEBHOOK"
+allowed "${SA}-injector" "list deployments.apps -A" "watch pods -A" "get configmaps -A" "get namespaces" \
+  "list mutatingwebhookconfigurations.admissionregistration.k8s.io" "list instrumentations.collectorctrl.io -A" \
+  "patch instrumentations.collectorctrl.io --subresource=status -A" "delete pods -A" "create pods --subresource=eviction -A" \
+  "update $OWN_WEBHOOK" "update leases.coordination.k8s.io/${INJECTOR} -n $NS"
+denied "${SA}-injector" "list configmaps -A" "list services -A" "update leases.coordination.k8s.io -n kube-system" "get collectormonitors.collectorctrl.io -A"
+for account in "$SA" "${SA}-injector"; do
+  denied "$account" "get secrets -A" "list secrets -A" "get secrets -n $NS" "update deployments.apps -A" "patch configmaps -A" \
+    "create pods -A" "update pods -A" "update mutatingwebhookconfigurations.admissionregistration.k8s.io/some-other-webhook" \
+    "create mutatingwebhookconfigurations.admissionregistration.k8s.io" "update instrumentations.collectorctrl.io -A" \
+    "update collectormonitors.collectorctrl.io -A" "update leases.coordination.k8s.io -A"
 done
 echo "RBAC ok"
 
@@ -305,7 +320,7 @@ kubectl -n shop get pod "$FLAKY" -o jsonpath='{.metadata.annotations.collectorct
 [ -z "$(kubectl -n shop get pod "$FLAKY" -o jsonpath='{.spec.initContainers}')" ] || fail "replacement pod still has the agent"
 kubectl -n shop delete pod "$FLAKY" --wait=false; sleep 20
 kubectl -n shop rollout status deploy/flaky --timeout=120s || fail "flaky did not recover after pod deletion"
-REVERTED="$(kubectl -n "$NS" logs "deploy/${RELEASE}" | reverted_pods)"
+REVERTED="$(injector_logs | reverted_pods)"
 [ "$(grep -c . <<<"$REVERTED")" = "1" ] || fail "expected exactly one reverted pod, saw: ${REVERTED:-none}"
 ST="$(kubectl -n shop get instrumentation broken-agent -o jsonpath='{.status.workloads[0].state}')"
 [ "$ST" = "reverted" ] || fail "revert record lost after pod recreation (state: ${ST:-none})"
@@ -497,12 +512,36 @@ echo "Telemetry ok: server span received from pod ${CHECKOUT}"
 
 step "Reconcile for a while, then read the logs"
 sleep 45
-LOGS="$(kubectl -n "$NS" logs "deploy/${RELEASE}")"
+LOGS="$(kubectl -n "$NS" logs "deploy/${RELEASE}"; injector_logs)"
 grep -q 'starting manager' <<<"$LOGS" || fail "no startup log line"
 if grep -iE 'is forbidden|panic|unable to create controller' <<<"$LOGS"; then fail "errors in operator logs"; fi
-RESTARTS="$(kubectl -n "$NS" get pods -l app.kubernetes.io/name=collectorctrl-operator -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')"
-[ "${RESTARTS:-0}" = "0" ] || fail "operator restarted ${RESTARTS} times"
+RESTARTS="$(kubectl -n "$NS" get pods -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{"\n"}{end}' | sort -u)"
+[ "$RESTARTS" = "0" ] || fail "operator pods restarted: $(tr '\n' ' ' <<<"$RESTARTS")"
 echo "Operator healthy, no RBAC errors, no restarts"
+
+step "New pods get the agent while the injector pods are replaced"
+kubectl create namespace steady --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n "$NS" rollout restart "deploy/${INJECTOR}"
+kubectl -n "$NS" rollout status "deploy/${INJECTOR}" --timeout=180s >/dev/null &
+ROLLOUT=$!
+CREATED=0; MISSED=0; LAST=no
+while :; do
+  # A server-side dry run passes through the webhook and stores nothing.
+  STATUS="$(kubectl -n steady run "p-${CREATED}" --image=busybox:1.36 --env=JAVA_HOME=/opt/java --labels=collectorctrl.io/instrument-java=true \
+    --restart=Never --dry-run=server -o jsonpath='{.metadata.annotations.collectorctrl\.io/instrumentation-status}')" || fail "pod refused"
+  CREATED=$((CREATED + 1))
+  [ "$STATUS" = "injected" ] || MISSED=$((MISSED + 1))
+  # Go on until the old pods are gone, not only until the new ones are ready.
+  if ! kill -0 "$ROLLOUT" 2>/dev/null; then
+    [ "$LAST" = yes ] && break
+    [ "$(kubectl -n "$NS" get pods -l "app.kubernetes.io/name=${INJECTOR}" --no-headers | wc -l | tr -d ' ')" = "2" ] && LAST=yes
+  fi
+done
+wait "$ROLLOUT" || fail "injector did not roll out"
+[ "$MISSED" = "0" ] || fail "${MISSED} of ${CREATED} pods missed the agent while the injector was replaced"
+CAS="$(kubectl get mutatingwebhookconfiguration "${RELEASE}-java" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | base64 -d | grep -c BEGIN)"
+[ "$CAS" = "2" ] || fail "expected the CAs of the two injector pods in the webhook configuration, got ${CAS}"
+echo "Availability ok: ${CREATED} pods created during the replacement, none missed"
 
 step "Turn instrumentation off: running pods keep the agent until they are restarted"
 helm upgrade "$RELEASE" "$CHART" --namespace "$NS" --reset-then-reuse-values --wait --timeout 3m \

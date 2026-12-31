@@ -1,3 +1,5 @@
+# The observer, which holds the CollectorCtrl credentials, runs as one pod. The
+# webhook has its own replicas: instrumentation.webhook.replicas.
 replicaCount: 1
 
 image:
@@ -92,10 +94,12 @@ resources:
     cpu: 100m
     memory: 256Mi
 
-# Pod scheduling
+# Pod scheduling. nodeSelector and tolerations are for all pods of the chart,
+# affinity and priorityClassName for the observer (the webhook has its own).
 nodeSelector: {}
 tolerations: []
 affinity: {}
+priorityClassName: ""
 
 # Pod security context
 podSecurityContext:
@@ -134,15 +138,15 @@ serviceMonitor:
   scrapeTimeout: 10s
   labels: {}
 
-# Leader election is not needed: the observer runs exactly one replica because
-# credential storage supports a single writer (replicaCount must stay 1).
-# Leave disabled; enabling it only adds a Lease lock and its RBAC.
+# For the observer only, which runs exactly one replica because credential
+# storage supports a single writer. Leave disabled; enabling it only adds a
+# Lease and its RBAC. The webhook pods always use a Lease of their own.
 leaderElection:
   enabled: false
 
-# Java auto-instrumentation (0.9). Off by default. When enabled, the operator
-# serves a pod-mutating webhook (failurePolicy Ignore, so an operator that is
-# down does not block pods; an agent image that cannot be pulled does, see
+# Java auto-instrumentation. Off by default. When enabled, a second Deployment
+# ("injector") serves a pod-mutating webhook (failurePolicy Ignore, so an
+# injector that is down does not block pods; an agent image that cannot be pulled does, see
 # docs/auto-instrumentation.md#what-can-still-stop-a-pod). It adds the
 # OpenTelemetry Java agent to pods whose template carries
 # collectorctrl.io/instrument-java: "true" (every pod) or "canary" (one pod per
@@ -184,5 +188,23 @@ instrumentation:
     - kube-public
     - kube-node-lease
   webhook:
+    # Pods that serve the webhook. With two or more, node drains and upgrades do
+    # not leave new pods without the agent. One of them watches canaries.
+    replicas: 2
+    # They keep only opted-in pods in memory, no ConfigMaps
+    # (docs/installation.md#sizing).
+    resources:
+      limits:
+        cpu: 500m
+        memory: 512Mi
+      requests:
+        cpu: 50m
+        memory: 128Mi
+    # Spread over nodes and zones where possible, also without an affinity here.
+    affinity: {}
+    priorityClassName: ""
+    # Empty: created by the chart; with serviceAccount.create=false the
+    # observer's account.
+    serviceAccountName: ""
     # Timeout for the API server's call to the webhook (1 to 30).
     timeoutSeconds: 5

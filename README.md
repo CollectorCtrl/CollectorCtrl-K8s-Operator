@@ -244,7 +244,7 @@ spec:
 - **Canary and revert.** One pod per workload revision first. If it crash-loops, the revision is reverted, the pod
   replaced by one without the agent, and the reason recorded. Nothing running is ever modified in place.
 - **Designed not to block pods.** The webhook is `failurePolicy: Ignore` with a 5 s timeout and always answers
-  *allowed*, so pods start without the agent when the operator is down. A pod that did get the agent has one more
+  *allowed*, so pods start without the agent when no webhook pod answers. A pod that did get the agent has one more
   init container: if the **agent image cannot be pulled**, that pod does not start. A canary in this state is
   reverted; with `"true"` it stays until you fix the image or remove the label. Try a canary first, and mirror the
   image if nodes cannot reach `ghcr.io`.
@@ -379,8 +379,8 @@ The most used Helm values (full reference in [docs/configuration.md](docs/config
 - **Kubernetes.** CI runs the end-to-end test on Kubernetes 1.33 and 1.37 (kind) for every change. Versions down to
   1.30 are expected to work but are not tested. EKS, AKS, GKE (Standard and Autopilot), OpenShift (with
   `values-openshift.yaml`) and self-managed clusters are validation targets, not certified platforms.
-- **One install per cluster**, with a unique, stable cluster ID. A single replica (`Recreate` strategy) because the
-  credential volume has one writer.
+- **One install per cluster**, with a unique, stable cluster ID. The part that reports runs
+  as a single replica because the credential volume has one writer; the auto-instrumentation webhook has two.
 - **Not resolved:** `${env:...}` expansion, secret providers, `--config` merges and remote config providers. The UI
   shows values that depend on them as unresolved.
 - **Not verified:** that the running collector loaded the mounted config, or that telemetry reaches its destination.

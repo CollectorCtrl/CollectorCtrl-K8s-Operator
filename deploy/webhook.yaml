@@ -1,10 +1,169 @@
-# Java auto-instrumentation (optional). Apply together with
-# INSTRUMENTATION=true in deployment.yaml (deploy/deploy.sh does both when
-# INSTRUMENTATION=true). Mirrors the chart with instrumentation.enabled=true.
-#
-# The operator generates its own serving certificate at start and writes the
-# CA into caBundle below, so it is left empty here on purpose. failurePolicy
-# Ignore: if the operator is down, pods start without the agent.
+# Java auto-instrumentation (optional). Apply together with INSTRUMENTATION=true
+# in deployment.yaml (deploy/deploy.sh does both when INSTRUMENTATION=true).
+# Mirrors the chart with instrumentation.enabled=true. Add secrets/get with
+# resourceNames to the injector's ClusterRole for a registry credentials Secret
+# if a profile names one.
+# The observer reads profiles for its readiness report.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: collectorctrl-operator-instrumentation
+  labels:
+    app.kubernetes.io/name: collectorctrl-operator
+    app.kubernetes.io/managed-by: kubectl
+rules:
+  - apiGroups: ["collectorctrl.io"]
+    resources: ["instrumentations"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: collectorctrl-operator-instrumentation
+  labels:
+    app.kubernetes.io/name: collectorctrl-operator
+    app.kubernetes.io/managed-by: kubectl
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: collectorctrl-operator-instrumentation
+subjects:
+  - kind: ServiceAccount
+    name: collectorctrl-operator
+    namespace: collectorctrl-operator
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: collectorctrl-operator-injector
+  namespace: collectorctrl-operator
+  labels:
+    app.kubernetes.io/name: collectorctrl-operator-injector
+    app.kubernetes.io/instance: collectorctrl-operator
+    app.kubernetes.io/version: "0.9.2"
+    app.kubernetes.io/managed-by: kubectl
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: collectorctrl-operator-injector
+  labels:
+    app.kubernetes.io/name: collectorctrl-operator-injector
+    app.kubernetes.io/instance: collectorctrl-operator
+    app.kubernetes.io/version: "0.9.2"
+    app.kubernetes.io/managed-by: kubectl
+rules:
+  - apiGroups: ["apps"]
+    resources: ["daemonsets", "deployments", "statefulsets", "replicasets"]
+    verbs: ["get", "list", "watch"]
+  # Evict removes a failing canary pod (autoRevert). Delete is for a pod that is
+  # not Ready and whose disruption budget refuses eviction.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps", "namespaces"]
+    verbs: ["get"]
+  - apiGroups: ["collectorctrl.io"]
+    resources: ["instrumentations"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["collectorctrl.io"]
+    resources: ["instrumentations/status"]
+    verbs: ["patch"]
+  # All are listed to see other injectors; the CA bundle is written into one.
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["mutatingwebhookconfigurations"]
+    verbs: ["list"]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["mutatingwebhookconfigurations"]
+    resourceNames: ["collectorctrl-operator-java"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: collectorctrl-operator-injector
+  labels:
+    app.kubernetes.io/name: collectorctrl-operator-injector
+    app.kubernetes.io/instance: collectorctrl-operator
+    app.kubernetes.io/version: "0.9.2"
+    app.kubernetes.io/managed-by: kubectl
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: collectorctrl-operator-injector
+subjects:
+  - kind: ServiceAccount
+    name: collectorctrl-operator-injector
+    namespace: collectorctrl-operator
+---
+# The Lease of the canary watch, and the events about who holds it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: collectorctrl-operator-injector
+  namespace: collectorctrl-operator
+  labels:
+    app.kubernetes.io/name: collectorctrl-operator-injector
+    app.kubernetes.io/instance: collectorctrl-operator
+    app.kubernetes.io/version: "0.9.2"
+    app.kubernetes.io/managed-by: kubectl
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["collectorctrl-operator-injector"]
+    verbs: ["get", "update"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: collectorctrl-operator-injector
+  namespace: collectorctrl-operator
+  labels:
+    app.kubernetes.io/name: collectorctrl-operator-injector
+    app.kubernetes.io/instance: collectorctrl-operator
+    app.kubernetes.io/version: "0.9.2"
+    app.kubernetes.io/managed-by: kubectl
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: collectorctrl-operator-injector
+subjects:
+  - kind: ServiceAccount
+    name: collectorctrl-operator-injector
+    namespace: collectorctrl-operator
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: collectorctrl-operator-injector
+  namespace: collectorctrl-operator
+  labels:
+    app.kubernetes.io/name: collectorctrl-operator-injector
+    app.kubernetes.io/instance: collectorctrl-operator
+    app.kubernetes.io/version: "0.9.2"
+    app.kubernetes.io/managed-by: kubectl
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: collectorctrl-operator-injector
+      app.kubernetes.io/instance: collectorctrl-operator
+---
+# Java auto-instrumentation: the API server calls the injector for every new
+# pod that carries collectorctrl.io/instrument-java. Each injector pod makes its
+# own serving certificate and writes its CA into caBundle below, so the field is
+# left empty here on purpose. failurePolicy Ignore: if no injector answers, pods
+# start without the agent rather than not at all.
 apiVersion: v1
 kind: Service
 metadata:
@@ -12,11 +171,13 @@ metadata:
   namespace: collectorctrl-operator
   labels:
     app.kubernetes.io/name: collectorctrl-operator
+    app.kubernetes.io/instance: collectorctrl-operator
+    app.kubernetes.io/version: "0.9.2"
     app.kubernetes.io/managed-by: kubectl
 spec:
   type: ClusterIP
   selector:
-    app.kubernetes.io/name: collectorctrl-operator
+    app.kubernetes.io/name: collectorctrl-operator-injector
     app.kubernetes.io/instance: collectorctrl-operator
   ports:
     - name: webhook
@@ -30,6 +191,8 @@ metadata:
   name: collectorctrl-operator-java
   labels:
     app.kubernetes.io/name: collectorctrl-operator
+    app.kubernetes.io/instance: collectorctrl-operator
+    app.kubernetes.io/version: "0.9.2"
     app.kubernetes.io/managed-by: kubectl
 webhooks:
   - name: java.instrumentation.collectorctrl.io
@@ -65,54 +228,120 @@ webhooks:
             - kube-public
             - kube-node-lease
 ---
-# Extra permissions for auto-instrumentation: profiles and their status,
-# namespace labels, evicting a failing canary pod (autoRevert), and this one
-# webhook configuration (CA bundle). Delete is for a canary pod that is not
-# Ready and whose disruption budget refuses eviction. Add secrets/get with
-# resourceNames for a registry credentials Secret if a profile names one.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+# Java auto-instrumentation runs apart from the observer: it needs no
+# CollectorCtrl credentials, and new pods need it at any moment. Every replica
+# serves the webhook; the one that holds the Lease watches canaries.
+apiVersion: apps/v1
+kind: Deployment
 metadata:
-  name: collectorctrl-operator-instrumentation
+  name: collectorctrl-operator-injector
+  namespace: collectorctrl-operator
   labels:
-    app.kubernetes.io/name: collectorctrl-operator
+    app.kubernetes.io/name: collectorctrl-operator-injector
+    app.kubernetes.io/instance: collectorctrl-operator
+    app.kubernetes.io/version: "0.9.2"
     app.kubernetes.io/managed-by: kubectl
-rules:
-  - apiGroups: ["collectorctrl.io"]
-    resources: ["instrumentations"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["collectorctrl.io"]
-    resources: ["instrumentations/status"]
-    verbs: ["get", "update", "patch"]
-  - apiGroups: [""]
-    resources: ["namespaces"]
-    verbs: ["get", "list"]
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["delete"]
-  - apiGroups: [""]
-    resources: ["pods/eviction"]
-    verbs: ["create"]
-  - apiGroups: ["admissionregistration.k8s.io"]
-    resources: ["mutatingwebhookconfigurations"]
-    verbs: ["list"]
-  - apiGroups: ["admissionregistration.k8s.io"]
-    resources: ["mutatingwebhookconfigurations"]
-    resourceNames: ["collectorctrl-operator-java"]
-    verbs: ["get", "update", "patch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: collectorctrl-operator-instrumentation
-  labels:
-    app.kubernetes.io/name: collectorctrl-operator
-    app.kubernetes.io/managed-by: kubectl
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: collectorctrl-operator-instrumentation
-subjects:
-  - kind: ServiceAccount
-    name: collectorctrl-operator
-    namespace: collectorctrl-operator
+spec:
+  replicas: 2
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: collectorctrl-operator-injector
+      app.kubernetes.io/instance: collectorctrl-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: collectorctrl-operator-injector
+        app.kubernetes.io/instance: collectorctrl-operator
+    spec:
+      serviceAccountName: collectorctrl-operator-injector
+      securityContext:
+        fsGroup: 65532
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: collectorctrl-operator-injector
+              app.kubernetes.io/instance: collectorctrl-operator
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: collectorctrl-operator-injector
+              app.kubernetes.io/instance: collectorctrl-operator
+      containers:
+        - name: injector
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+            runAsGroup: 65532
+            runAsUser: 65532
+          image: "ghcr.io/collectorctrl/collectorctrl-k8s-operator/operator:0.9.2"
+          imagePullPolicy: IfNotPresent
+          args:
+            - --mode=injector
+            - --metrics-bind-address=:8080
+            - --health-probe-bind-address=:8081
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: LEASE_NAME
+              value: collectorctrl-operator-injector
+            - name: WEBHOOK_SERVICE_NAME
+              value: collectorctrl-operator-webhook
+            - name: WEBHOOK_CONFIGURATION_NAME
+              value: collectorctrl-operator-java
+            - name: WEBHOOK_CERT_DIR
+              value: /tmp/k8s-webhook-server/serving-certs
+          volumeMounts:
+            - name: webhook-certs
+              mountPath: /tmp/k8s-webhook-server/serving-certs
+          ports:
+            - name: metrics
+              containerPort: 8080
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+            - name: webhook
+              containerPort: 9443
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            limits:
+              cpu: 500m
+              memory: 512Mi
+            requests:
+              cpu: 50m
+              memory: 128Mi
+      volumes:
+        # Each pod makes its own certificate; the key never leaves its memory.
+        - name: webhook-certs
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
