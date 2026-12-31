@@ -29,7 +29,7 @@ flowchart TB
         crc["CollectorMonitor reconciler<br/><i>explicit monitors</i>"]
         lrc["Label reconcilers ×3<br/><i>DaemonSet · Deployment · StatefulSet<br/>with collectorctrl.io/observe</i>"]
         obs["observe()<br/>workload → container → ConfigMap/key<br/>→ pods → analyse → report"]
-        cobs["Cluster observer<br/><i>leader-only: inventory every 60 s,<br/>readiness every 5 min</i>"]
+        cobs["Cluster observer<br/><i>leader-only: inventory every 60 s,<br/>readiness on change</i>"]
         pool["Connection pool<br/>one OpAMP client per identity"]
         cc["Cluster OpAMP client"]
         crc --> obs
@@ -53,7 +53,7 @@ flowchart TB
 | Label reconcilers | `operator/controllers/label_controller.go` | Labelled workload created, updated or deleted; label added or removed; Pod, ConfigMap or monitor changes in the namespace; report interval | Nothing (errors go to the log) |
 | Analysis | `operator/controllers/insight.go`, `internal/otelconfig` | Every observation | Nothing |
 | Cluster observer | `operator/controllers/cluster_observer.go` | Timer (60 s), leader only | Nothing |
-| Readiness scan | `operator/controllers/readiness.go`, `internal/readiness` | Cluster observer, every `readiness.interval` (5 min) | Nothing |
+| Readiness scan | `operator/controllers/readiness.go`, `internal/readiness` | Cluster observer, every 60 s; sent on change and at least every `readiness.interval` (5 min) | Nothing |
 | OpAMP client | `pkg/opamp` | Reconcilers | Credentials on the credential volume |
 
 ## The observation pipeline
@@ -144,6 +144,9 @@ The server treats a snapshot as current only if both its source time and its rec
 `max(2 min, 2 × interval + 30 s)` (with 30 s clock-skew tolerance). Older or replayed snapshots never replace newer
 ones, even across reconnects.
 
+The cluster connection names the operator's version in its description, as the attribute
+`collectorctrl.operator.version` (0.10).
+
 ### `k8s_cluster_inventory_v1` (per cluster, every 60 s)
 
 | Field | Meaning |
@@ -157,7 +160,7 @@ A workload is listed when a container image's **repository path** (never its tag
 `opentelemetry-collector`, `otelcol`, `otel-collector`, `aws-otel-collector`, `elastic-otel-collector`,
 `dynatrace-otel-collector`, `nrdot-collector` or `grafana/alloy`.
 
-### `k8s_instrumentation_readiness_v1` (per cluster, every 5 minutes)
+### `k8s_instrumentation_readiness_v1` (per cluster, on change and at least every 5 minutes)
 
 | Field | Meaning |
 | --- | --- |
@@ -166,7 +169,11 @@ A workload is listed when a container image's **repository path** (never its tag
 | `injectors_checked` | `false` when namespaces or webhooks could not be listed (namespace-scoped install, RBAC) |
 | `injectors[]` | APM injector webhooks: `name` (MutatingWebhookConfiguration), `vendor` (including `collectorctrl` for the operator's own webhook, which counts as the OpenTelemetry family), `mode` (`request` or `selector`), `webhooks[]`, `failure_policy` |
 | `workloads[]` | `namespace`, `kind`, `name`, `uid`, `stack`, `stack_source`, `pod` (running pod inspected, if any), `verdict`, `containers[]`, `instrumentation` (0.9, optional) |
-| `instrumentation` | CollectorCtrl's own Java auto-instrumentation for the workload: `requested` (`all`, `canary`), `profile`, `state` (`pending`, `canary`, `rolled-out`, `reverted`, `skipped`), `pods` carrying the agent, `reason` (skip or revert) |
+| `instrumentation` | CollectorCtrl's own Java auto-instrumentation for the workload: `requested` (`all`, `canary`), `profile`, `state` (`pending`, `canary`, `rolled-out`, `reverted`, `skipped`), `pods` carrying the agent, `running_pods` (0.9.1), `reason` (skip or revert), and the evidence below (0.10) |
+| `instrumentation`, evidence | `revision` the state is about; `since` when a `canary`, `rolled-out` or `reverted` state began; `ready_pods` of `pods`; `restarts` of the containers with the agent in the running pods; `last_exit` (`container`, `reason`, `exit_code`, `finished_at`), how one of them last ended. After a revert it is the canary's, kept in the profile's status because the pod is gone. The termination message is never read |
+| `auto_instrumentation` | 0.10; absent from older operators. `enabled` (the chart's `instrumentation.enabled`), `profiles_checked` (`false`: they could not be read), `profile_count`, `profiles[]` (at most 200) |
+| `profiles[]` | `namespace`, `name`, `default`, `endpoint` (scheme, host and port only), `protocol`, `max_restarts`, `auto_revert`, `pods`, `conditions[]` (`type`: `Ready` or `TakesOver`, `status`, `reason`, `message`, `since`; none until the operator has looked at the current version of the profile) |
+| `namespace_labels` | 0.10. By namespace, the labels named in `readiness.namespaceLabels`; absent when none is configured |
 | `containers[]` | `name`, `image`, `language`, `language_source`, `agents[]`, `requests[]`, `selected_by[]`, `launcher[]`, `vendor_env[]`, `otel_env[]` (0.9), `verdict`, `findings[]`, `reasons[]` (finding messages, for older readers) |
 | `otel_env[]` | Every `OTEL_*` variable of the container: `name`, `value` (absent when unresolved or redacted), `source` (as launcher sources), `resolved`, `in_pod` (added by a webhook), `redacted` (name contains HEADERS, TOKEN, KEY, SECRET, PASSWORD, CREDENTIAL or AUTH). Endpoint values hold scheme, host and port only. Values are capped at 1,024 characters |
 | `findings[]` | `code` (stable, see below), `severity` (`blocker`, `warning`, `info`), `subject`, `message` |

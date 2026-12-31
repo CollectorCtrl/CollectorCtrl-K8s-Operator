@@ -175,6 +175,11 @@ applications and collectors keep running, but nothing is reported, new pods star
 canaries are not reverted. Look at `kubectl -n collectorctrl-operator get pods,events`, then go back with
 `helm rollback collectorctrl-operator -n collectorctrl-operator`. Credentials stay on their volume.
 
+### From 0.9.2
+
+- Apply the CRDs as shown above. With the old one the operator works, but a reverted canary lacks `lastExit`, how it
+  ended.
+
 ### From 0.9.1
 
 - Apply the CRDs as shown above. With the old one the operator works, but `kubectl get instrumentations` lacks the new

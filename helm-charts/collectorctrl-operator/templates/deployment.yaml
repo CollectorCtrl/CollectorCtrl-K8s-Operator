@@ -69,6 +69,8 @@ spec:
               value: {{ .Values.readiness.interval | quote }}
             - name: READINESS_EXCLUDE_NAMESPACES
               value: {{ join "," .Values.readiness.excludeNamespaces | quote }}
+            - name: READINESS_NAMESPACE_LABELS
+              value: {{ join "," .Values.readiness.namespaceLabels | quote }}
             - name: INSTRUMENTATION
               value: {{ ternary "true" "false" .Values.instrumentation.enabled | quote }}
             {{- if .Values.instrumentation.enabled }}

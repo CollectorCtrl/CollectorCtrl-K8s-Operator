@@ -125,8 +125,14 @@ func TestReadinessIsSentAfterEveryConnect(t *testing.T) {
 	defer func(d time.Duration) { reconnectPause = d }(reconnectPause)
 	reconnectPause = 10 * time.Millisecond
 	reports := make(chan servertypes.Connection, 100)
+	versions := make(chan string, 100)
 	callbacks := servertypes.ConnectionCallbacks{
 		OnMessage: func(_ context.Context, c servertypes.Connection, m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+			for _, a := range m.GetAgentDescription().GetNonIdentifyingAttributes() {
+				if a.Key == "collectorctrl.operator.version" {
+					versions <- a.Value.GetStringValue()
+				}
+			}
 			if cm := m.CustomMessage; cm != nil && cm.Type == "k8s_instrumentation_readiness_v1" {
 				reports <- c
 			}
@@ -149,7 +155,7 @@ func TestReadinessIsSentAfterEveryConnect(t *testing.T) {
 
 	app := appDeployment("shop", "orders", corev1.Container{Name: "app", Image: "acme/orders:1", Command: []string{"java"}})
 	o := readinessFixture(t, false, app)
-	o.ReadinessEnabled, o.Interval = true, time.Hour
+	o.ReadinessEnabled, o.Interval, o.Version = true, time.Hour, "0.10.0"
 	r := o.Monitors
 	r.DefaultServer, r.CredentialDirectory, r.EnrollmentToken = "wss"+strings.TrimPrefix(srv.URL, "https"), t.TempDir(), "cce_dummy"
 	r.TLSConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig
@@ -169,6 +175,9 @@ func TestReadinessIsSentAfterEveryConnect(t *testing.T) {
 		}
 	}
 	first := next("the start")
+	if len(versions) == 0 || <-versions != "0.10.0" {
+		t.Error("the connection does not name the operator's version")
+	}
 	if err := first.Disconnect(); err != nil {
 		t.Fatal(err)
 	}

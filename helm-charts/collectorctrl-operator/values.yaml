@@ -77,6 +77,10 @@ readiness:
     - kube-system
     - kube-public
     - kube-node-lease
+  # Labels of namespaces to send with the report, so that CollectorCtrl can
+  # group applications by owner, e.g. [team, cost-center]. At most 10 keys.
+  # Nothing is sent for namespaces without them. Needs rbac.clusterScoped.
+  namespaceLabels: []
 
 # Optional trusted CA bundle supplied as an existing ConfigMap (key ca.crt).
 opampCAConfigMap: ""

@@ -96,6 +96,21 @@ func TestDefaultProfileSamplerArgument(t *testing.T) {
 	}
 }
 
+// The keys reach the operator as one variable; the default sends none, also
+// when an upgrade with --reuse-values knows no such value.
+func TestNamespaceLabelsValue(t *testing.T) {
+	for set, want := range map[string]string{"": `value: ""`, "readiness.namespaceLabels=null": `value: ""`,
+		`readiness.namespaceLabels={team,acme.io/domain}`: `value: "team,acme.io/domain"`} {
+		out, err := helmTemplate(t, set)
+		if err != nil {
+			t.Fatalf("%s: %s", set, out)
+		}
+		if _, rest, _ := strings.Cut(out, "name: READINESS_NAMESPACE_LABELS\n"); !strings.HasPrefix(strings.TrimSpace(rest), want) {
+			t.Errorf("%q renders %.60q, want %s", set, strings.TrimSpace(rest), want)
+		}
+	}
+}
+
 // clusterPermissions lists what the ClusterRoles in a manifest grant.
 func clusterPermissions(t *testing.T, manifest string) map[string]bool {
 	t.Helper()

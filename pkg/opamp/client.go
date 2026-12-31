@@ -460,6 +460,47 @@ type InstrumentationReadiness struct {
 	Workloads             []ReadinessWorkload  `json:"workloads"`
 	Summary               map[string]int       `json:"summary"` // workloads per verdict, before truncation
 	Truncated             bool                 `json:"truncated,omitempty"`
+	// AutoInstrumentation says whether this operator can add agents, and the
+	// state of its profiles. Operators before 0.10 leave it out.
+	AutoInstrumentation *AutoInstrumentation `json:"auto_instrumentation,omitempty"`
+	// NamespaceLabels holds, by namespace, the labels the administrator chose
+	// to send (readiness.namespaceLabels), such as team. Only namespaces that
+	// have a reported workload and one of the labels are listed (0.10).
+	NamespaceLabels map[string]map[string]string `json:"namespace_labels,omitempty"`
+}
+
+// AutoInstrumentation describes the operator's own Java auto-instrumentation.
+type AutoInstrumentation struct {
+	Enabled bool `json:"enabled"` // instrumentation.enabled of the chart
+	// ProfilesChecked is false when the profiles could not be read, so an empty
+	// list then does not mean that there is none.
+	ProfilesChecked bool                     `json:"profiles_checked"`
+	ProfileCount    int                      `json:"profile_count"` // before truncation
+	Profiles        []InstrumentationProfile `json:"profiles,omitempty"`
+}
+
+// InstrumentationProfile is the state of one Instrumentation resource.
+type InstrumentationProfile struct {
+	Namespace   string `json:"namespace"`
+	Name        string `json:"name"`
+	Default     bool   `json:"default,omitempty"` // used where a namespace has no profile of its own
+	Endpoint    string `json:"endpoint"`          // scheme, host and port only
+	Protocol    string `json:"protocol"`
+	MaxRestarts int    `json:"max_restarts"` // of a canary, before it is reverted
+	AutoRevert  bool   `json:"auto_revert"`  // false: a revert leaves the pod running
+	Pods        int    `json:"pods"`
+	// Conditions as in the resource's status: Ready and TakesOver. Empty until
+	// the operator has looked at the profile.
+	Conditions []ProfileCondition `json:"conditions,omitempty"`
+}
+
+// ProfileCondition is a condition of an Instrumentation resource.
+type ProfileCondition struct {
+	Type    string     `json:"type"`
+	Status  string     `json:"status"` // True, False or Unknown
+	Reason  string     `json:"reason"`
+	Message string     `json:"message"`
+	Since   *time.Time `json:"since,omitempty"`
 }
 
 // ReadinessWorkload is one application workload and its containers.
@@ -489,6 +530,25 @@ type InstrumentationState struct {
 	// ignore it, so Reason also says it in words when the two differ).
 	RunningPods int    `json:"running_pods"`
 	Reason      string `json:"reason,omitempty"` // "<code>: <text>" or text: why skipped or reverted, or what is left to do
+
+	// The evidence to judge a rollout by (0.10, optional).
+
+	Revision string `json:"revision,omitempty"` // of the workload, that the state is about
+	// Since is when a canary, rolled-out or reverted state began.
+	Since     *time.Time `json:"since,omitempty"`
+	ReadyPods int        `json:"ready_pods"` // of Pods
+	Restarts  int        `json:"restarts"`   // of the containers with the agent, in the running pods
+	// LastExit is how a container with the agent last ended. After a revert it
+	// is the canary's, whose pod is gone.
+	LastExit *ContainerExit `json:"last_exit,omitempty"`
+}
+
+// ContainerExit is how a container ended, without its termination message.
+type ContainerExit struct {
+	Container  string     `json:"container"`
+	Reason     string     `json:"reason,omitempty"` // the kubelet's, e.g. Error or OOMKilled
+	ExitCode   int32      `json:"exit_code"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
 
 func keyVal(k, v string) *protobufs.KeyValue {

@@ -160,6 +160,11 @@ func main() {
 		observer.OperatorNamespace = os.Getenv("POD_NAMESPACE")
 		observer.ReadinessExclude = readinessExclusions(os.Getenv("READINESS_EXCLUDE_NAMESPACES"), os.Getenv("POD_NAMESPACE"))
 		observer.InstrumentationEnabled = instrumentation
+		observer.Version = version
+		var rejected []string
+		if observer.NamespaceLabels, rejected = controllers.NamespaceLabelKeys(os.Getenv("READINESS_NAMESPACE_LABELS")); len(rejected) > 0 {
+			setupLog.Info("ignoring entries of READINESS_NAMESPACE_LABELS: not a label key, or more than 10", "entries", rejected)
+		}
 		if err := mgr.Add(observer); err != nil {
 			setupLog.Error(err, "unable to add cluster observer")
 			os.Exit(1)

@@ -220,8 +220,9 @@ Restarts of sidecars without the agent do not count. When the agent init contain
 (`restartPolicy: Never`), the revert is recorded, the failed pod stays for its logs, and the Job's next pod starts
 without the agent. A revert does this:
 
-- the profile's `status.workloads[]` entry becomes `state: reverted` with the reason, and the webhook skips every
-  further pod of that revision (`reverted`);
+- the profile's `status.workloads[]` entry becomes `state: reverted` with the reason and `lastExit`, how a container of
+  the canary last ended (the pod is removed next), and the webhook skips every further pod of that revision
+  (`reverted`);
 - with `canary.autoRevert: true` (default) the failing pod is evicted; its replacement starts without the agent. A
   `PodDisruptionBudget` is respected while the pod is Ready: the operator then tries again every 30 seconds. A pod that
   is not Ready is deleted when eviction fails, because it serves nobody;

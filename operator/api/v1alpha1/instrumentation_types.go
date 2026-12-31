@@ -258,12 +258,38 @@ type InstrumentedWorkload struct {
 	// Reason explains a revert.
 	// +optional
 	Reason string `json:"reason,omitempty"`
+	// LastExit is how a container of the canary last ended before the revert,
+	// which removes the pod.
+	// +optional
+	LastExit *ContainerExit `json:"lastExit,omitempty"`
 	// ProfileGeneration is the profile's generation when it was reverted.
 	// +optional
 	ProfileGeneration int64 `json:"profileGeneration,omitempty"`
 	// LastTransition is when the state last changed.
 	// +optional
 	LastTransition *metav1.Time `json:"lastTransition,omitempty"`
+}
+
+// ContainerExit is how a container ended. It has no termination message: that
+// can hold log lines of the application.
+type ContainerExit struct {
+	Container string `json:"container"`
+	// Reason is the kubelet's, e.g. Error or OOMKilled.
+	// +optional
+	Reason   string `json:"reason,omitempty"`
+	ExitCode int32  `json:"exitCode"`
+	// +optional
+	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
+}
+
+// DeepCopy returns a copy of this ContainerExit.
+func (in *ContainerExit) DeepCopy() *ContainerExit {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.FinishedAt = in.FinishedAt.DeepCopy()
+	return &out
 }
 
 // +kubebuilder:object:root=true
@@ -324,6 +350,7 @@ func (in *Instrumentation) DeepCopyInto(out *Instrumentation) {
 			if w.LastTransition != nil {
 				w.LastTransition = w.LastTransition.DeepCopy()
 			}
+			w.LastExit = w.LastExit.DeepCopy()
 			out.Status.Workloads[i] = w
 		}
 	}

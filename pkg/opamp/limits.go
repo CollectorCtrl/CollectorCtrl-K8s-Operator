@@ -27,6 +27,8 @@ const (
 	maxContainers = 32
 	maxCandidates = 2000
 	maxRolledPods = 100000
+	maxProfiles   = 200
+	maxConditions = 8
 
 	// The server counts an injector's name and failure policy, and a launcher
 	// variable's name, against maxItems together with the list itself.
@@ -101,6 +103,23 @@ func CleanReadiness(rep InstrumentationReadiness) InstrumentationReadiness {
 	for i := range rep.Workloads {
 		cleanWorkload(&rep.Workloads[i])
 	}
+	if ai := rep.AutoInstrumentation; ai != nil {
+		ai.Profiles = capped(&header, ai.Profiles, maxProfiles)
+		for i := range ai.Profiles {
+			p := &ai.Profiles[i]
+			for _, s := range []*string{&p.Namespace, &p.Name, &p.Endpoint, &p.Protocol} {
+				header.text(s, maxText)
+			}
+			p.Pods = min(p.Pods, maxRolledPods)
+			p.Conditions = capped(&header, p.Conditions, maxConditions)
+			for j := range p.Conditions {
+				c := &p.Conditions[j]
+				for _, s := range []*string{&c.Type, &c.Status, &c.Reason, &c.Message} {
+					header.text(s, maxText)
+				}
+			}
+		}
+	}
 	fitReadiness(&rep, maxReadinessBytes)
 	return rep
 }
@@ -115,7 +134,13 @@ func cleanWorkload(w *ReadinessWorkload) {
 	if st := w.Instrumentation; st != nil {
 		c.text(&st.Profile, maxText)
 		c.text(&st.Reason, maxText)
+		c.text(&st.Revision, maxText)
 		st.Pods = min(st.Pods, maxRolledPods)
+		st.ReadyPods, st.Restarts = min(st.ReadyPods, maxRolledPods), min(st.Restarts, maxRolledPods)
+		if e := st.LastExit; e != nil {
+			c.text(&e.Container, maxText)
+			c.text(&e.Reason, maxText)
+		}
 	}
 	for i := range w.Containers {
 		cleanContainer(&w.Containers[i])

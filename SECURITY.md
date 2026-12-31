@@ -51,6 +51,11 @@ The operator has two modes. The default install **observes only**. Java auto-ins
   `TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `CREDENTIAL` or `AUTH`. Do not put a credential into any other `OTEL_*`
   variable, for example into `OTEL_RESOURCE_ATTRIBUTES`. From 0.9.1, variables with `ENDPOINT` in their name are sent
   as scheme, host and port only, and `user:password@` is removed from URLs in the others.
+- **Auto-instrumentation state** (from 0.10): whether it is on, the profiles with their exporter's scheme, host and
+  port, and the conditions of their status. A condition can quote the API server's reason for refusing a pod, which may
+  come from another admission webhook. Of a container that ended, only its name, the reason, the exit code and the time
+  are sent and kept, never its termination message.
+- **Namespace labels** only when you name them in `readiness.namespaceLabels` (from 0.10; none by default).
 - **Values from Secrets are never read** for any of these reports.
 
 Turn the readiness report off with `readiness.enabled=false`.

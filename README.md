@@ -102,7 +102,7 @@ flowchart TB
    pods. It then parses the configuration's pipelines to infer the role, the stack and the export topology.
 4. **Report.** Each observed collector gets its own OpAMP identity (`k8s://<cluster-id>/<workload-uid>/<container>`)
    and sends a snapshot every 30 seconds. One extra cluster connection carries the candidate list.
-5. **Assess applications.** Every 5 minutes the cluster connection also sends an
+5. **Assess applications.** When something changes, and at least every 5 minutes, the cluster connection also sends an
    [instrumentation readiness](#instrumentation-readiness) report for every application workload.
 
 The details (identities, wire contracts, inference rules, freshness) are in [docs/architecture.md](docs/architecture.md).
