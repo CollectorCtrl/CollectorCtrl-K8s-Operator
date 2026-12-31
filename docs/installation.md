@@ -190,6 +190,10 @@ auto-instrumentation keeps its old pods until new ones are ready. Look at `kubec
   `app.kubernetes.io/name: collectorctrl-operator-injector`.
 - If you create service accounts yourself (`serviceAccount.create=false`), name one in
   `instrumentation.webhook.serviceAccountName`; otherwise the observer's account gets the injector's permissions too.
+- **Workloads with the label `"true"` are now guarded like canaries.** Pods whose agent cannot start are replaced by ones
+  without it, also those that hang at the moment of the upgrade ([rules](auto-instrumentation.md#full-rollouts)). To keep
+  the former behaviour, set `rollout.autoRevert: false` in your profiles
+  (`instrumentation.defaultProfile.rollout.autoRevert`) and apply the CRDs first.
 - With raw manifests, apply `deploy/rbac.yaml`, `deploy/webhook.yaml` and `deploy/deployment.yaml` together.
 
 ### From 0.9.1

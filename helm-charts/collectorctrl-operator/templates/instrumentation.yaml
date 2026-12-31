@@ -44,4 +44,6 @@ spec:
   canary:
     maxRestarts: {{ $p.canary.maxRestarts }}
     autoRevert: {{ $p.canary.autoRevert }}
+  rollout:
+    autoRevert: {{ $p.rollout.autoRevert }}
 {{- end }}

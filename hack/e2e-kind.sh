@@ -380,6 +380,51 @@ kubectl -n no-registry rollout status deploy/catalog --timeout=120s || fail "cat
 [ "$(condition no-registry unpullable Ready status)" = "False" ] || fail "profile is Ready again although its agent never started"
 echo "Unpullable image ok: reported, reverted, application running without the agent, profile not Ready"
 
+step "Full rollout: an agent that breaks the application is taken out, one that does not is left in"
+kubectl create namespace rollout --dry-run=client -o yaml | kubectl apply -f -
+# "breaks" stops when it has the agent. "broken" always stops, with or without.
+for app in breaks broken; do
+  case "$app" in
+    breaks) CMD='case "$JAVA_TOOL_OPTIONS" in *javaagent*) sleep 2; exit 1;; esac; sleep 3600' ;;
+    broken) CMD='sleep 2; exit 1' ;;
+  esac
+  kubectl apply -f - <<EOF2
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ${app}, namespace: rollout}
+spec:
+  replicas: 3
+  selector: {matchLabels: {app: ${app}}}
+  template:
+    metadata: {labels: {app: ${app}, collectorctrl.io/instrument-java: "true"}}
+    spec:
+      containers:
+        - name: app
+          image: busybox:1.36
+          command: ["sh", "-c", '${CMD}']
+          env: [{name: JAVA_HOME, value: /opt/java}]
+          readinessProbe: {exec: {command: ["true"]}, initialDelaySeconds: 5}
+EOF2
+done
+for _ in $(seq 1 10); do
+  [ -n "$(kubectl -n rollout get pods -l app=breaks,collectorctrl.io/instrumented=java -o name)" ] && break
+  sleep 1
+done
+[ -n "$(kubectl -n rollout get pods -l app=breaks,collectorctrl.io/instrumented=java -o name)" ] || fail "breaks did not get the agent at first"
+kubectl -n rollout rollout status deploy/breaks --timeout=300s || fail "breaks does not run although the agent was to blame"
+[ -z "$(kubectl -n rollout get pods -l app=breaks,collectorctrl.io/instrumented=java --field-selector=status.phase=Running -o name)" ] || fail "breaks still runs with the agent"
+rollout_reason() { kubectl -n "$NS" get instrumentation default -o jsonpath="{.status.workloads[?(@.name==\"$1\")].reason}"; }
+rollout_reason breaks | grep -q 'pods failed with the agent' || fail "no reason recorded for breaks: $(rollout_reason breaks)"
+for _ in $(seq 1 60); do
+  rollout_reason broken | grep -q 'probably not the cause' && break
+  sleep 3
+done
+rollout_reason broken | grep -q 'probably not the cause' || fail "broken: the agent is still blamed: $(rollout_reason broken)"
+KEPT="$(kubectl -n rollout get pods -l app=broken,collectorctrl.io/instrumented=java --no-headers | wc -l | tr -d ' ')"
+[ "$KEPT" = "2" ] || fail "broken: one pod is replaced as a test, so 2 should still have the agent, got ${KEPT}"
+kubectl delete namespace rollout --timeout=120s
+echo "Full rollout ok: breaks runs without the agent, broken was tested with one pod and left alone"
+
 step "LimitRange: the agent's init container keeps to the namespace's limits"
 kubectl create namespace limited --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f - <<'EOF2'
