@@ -114,6 +114,9 @@ func (o *ClusterObserver) Readiness(ctx context.Context) (opamp.InstrumentationR
 		}
 		if o.InstrumentationEnabled {
 			w.Instrumentation = instrumentationState(tmpl, pods, profiles, ns, kind, obj.GetName())
+			if rep.InjectorsChecked {
+				noteMissed(w.Instrumentation, tmpl.Labels, pods, readiness.OwnInjector(rep.Injectors), nsLabels[ns])
+			}
 			noteNextProfile(w.Instrumentation, instrument.ProfileFor(tmpl.Annotations, ns, o.OperatorNamespace, profiles))
 			notePartialCoverage(containers, w.Instrumentation)
 		}
@@ -278,6 +281,33 @@ func hasConflict(containers []readiness.Container) bool {
 		}
 	}
 	return false
+}
+
+// noteMissed explains why pods that ask for the agent have none, not even a
+// note from the webhook: it does not cover their namespace, or nobody answered
+// when they were created. Nothing makes up for the latter but a restart.
+func noteMissed(st *opamp.InstrumentationState, template map[string]string, pods []corev1.Pod, own *readiness.Injector, namespace map[string]string) {
+	if st == nil || st.State != statePending {
+		return
+	}
+	if own == nil {
+		st.State, st.Reason = stateSkipped, "webhook_missing: the auto-instrumentation webhook is not registered in the cluster; upgrade or reinstall the operator's chart"
+		return
+	}
+	if !own.Covers(namespace, template) {
+		st.State, st.Reason = stateSkipped, "namespace_excluded: the webhook leaves this namespace out (instrumentation.excludeNamespaces)"
+		return
+	}
+	missed := 0
+	_, without := splitRunning(pods)
+	for _, p := range without {
+		if instrument.ModeOf(p.Labels) == st.Requested && p.Annotations[v1.AnnotationInstrumentationStatus] == "" && p.CreationTimestamp.After(own.Since()) {
+			missed++
+		}
+	}
+	if missed > 0 {
+		st.Reason = fmt.Sprintf("missed: %d of %d running pods were created while no webhook pod answered and run without the agent; restart them to add it", missed, st.RunningPods)
+	}
 }
 
 // noteNextProfile says when pods get another profile at their next restart,

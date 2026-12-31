@@ -190,9 +190,9 @@ init container, and these cases remain:
 
 | Case | What happens | What to do |
 | --- | --- | --- |
-| **The agent image cannot be pulled** (registry blocked or rate-limited, wrong name, missing pull secret) | The pod waits in `Init:ImagePullBackOff` and the application does not start. A `canary` is reverted and replaced after about 3 minutes. With `"true"` every new pod of the workload is affected, also after a node drain or scale-up | Mirror the image and set `spec.java.image`. Run a canary on the same node pools before `"true"`. A canary proves the pull on its own node only |
+| **The agent image cannot be pulled** (registry blocked or rate-limited, wrong name, missing pull secret) | The pod waits in `Init:ImagePullBackOff` and the application does not start. A `canary` is reverted and replaced after about 3 minutes, and so are the pods of a [full rollout](#full-rollouts) when a fifth or more are affected. A smaller number of pods, on one node for example, keeps waiting | Mirror the image and set `spec.java.image`. Run a canary on the same node pools before `"true"`. A canary proves the pull on its own node only |
 | **An admission rule rejects the changed pod** (a policy on allowed registries or init containers, for example) | The API server refuses the pod. The controller of the workload shows `FailedCreate` events, and there is no pod to revert, not even for a canary. For a Deployment the profile shows `Ready=False` with reason `PodsNotCreated` and the message | Allow the agent image and the `collectorctrl-java-agent` init container in the policy, or remove the label |
-| **The application fails with the agent** (too little memory, an incompatible library) | The container restarts. A `canary` is reverted; with `"true"` it keeps restarting and the profile shows `Ready=False` with reason `PodsFailing` | Leave room for the agent in the memory limit; start with a canary |
+| **The application fails with the agent** (too little memory, an incompatible library) | The container restarts. A `canary` is reverted, and a [full rollout](#full-rollouts) when a fifth of its pods or more fail. Otherwise the profile shows `Ready=False` with reason `PodsFailing` | Leave room for the agent in the memory limit; start with a canary |
 
 A rolling update keeps the old pods while new ones do not become ready, so a failed rollout normally does not take the
 application down. A `Recreate` strategy, a node drain or a single replica does not have that protection.
@@ -245,7 +245,22 @@ without the agent. A revert does this:
   for as long as the reverted revision still exists and asks for the agent (its ReplicaSet with that pod template
   hash, or the StatefulSet or DaemonSet); it is dropped once the revision is gone.
 
-With `"true"` nothing is reverted. A failing pod shows in the workload's `reason` in the profile's status.
+### Full rollouts
+
+With `"true"`, every new pod gets the agent, and there is usually none without it to compare with. The operator
+therefore looks at the pods of a revision together, by the same signs as for a canary:
+
+- When **a fifth of them or more** fail, the revision is reverted: its further pods start without the agent. Pods that
+  work keep it until they restart.
+- Pods in which **the agent cannot start** are replaced at once.
+- When **the application crashes**, one failing pod is replaced first. If the new one becomes Ready without the agent,
+  the others follow; those that are Ready between crashes one at a time, and a `PodDisruptionBudget` is respected. If
+  it fails too, the operator stops there and adds "the agent is probably not the cause" to the reason.
+- Crashes are **not** blamed on the agent when a pod of the same revision has been Ready with it for 30 minutes, or when
+  pods without it crash as well. Failing pods then show in the workload's `reason` and in `Ready`.
+
+A new revision gets the agent again. Set `rollout.autoRevert: false` in the profile to have failures reported only.
+Pods without a controller are never removed, because nothing would create them again; that is also true for a canary.
 
 ### What the profile's status says
 
@@ -256,8 +271,8 @@ With `"true"` nothing is reverted. A failing pod shows in the workload's `reason
 | `False` | `InvalidProfile` | The profile has a value that would keep the pod or the agent from starting. No pod gets it |
 | `False` | `PodsNotCreated` | The API server refuses the pods of a Deployment |
 | `False` | `AgentCannotStart` | The agent's init container cannot start (reported after 30 seconds), or a canary was reverted because of it. This is up to the agent image or the cluster, so other workloads would meet it too. After a revert it stays until the profile is changed, the agent starts in another pod, or the reverted revision is gone |
-| `False` | `PodsFailing` | A pod that runs with the agent is failing |
-| `True` | `Active` | None of these. A canary that was reverted because the application failed is named in the message |
+| `False` | `PodsFailing` | A pod that runs with the agent is failing. Of a reverted rollout: also without it |
+| `True` | `Active` | None of these. A canary or rollout that was reverted because the application failed is named in the message |
 
 A second condition, `TakesOver=True`, is there while running workloads would get this profile at their next restart
 instead of the one they run with. That happens when you create the first profile in a namespace whose workloads use

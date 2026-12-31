@@ -39,3 +39,6 @@ spec:
   canary:
     maxRestarts: 3
     autoRevert: true
+  rollout:
+    # Label "true": revert a revision when a fifth of its pods or more fail.
+    autoRevert: true

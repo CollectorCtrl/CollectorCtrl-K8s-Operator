@@ -6,6 +6,7 @@ package controllers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -504,7 +505,7 @@ func TestRevertRespectsDisruptionBudget(t *testing.T) {
 }
 
 // RELI-3: mode true is never reverted, but it does not look healthy either.
-func TestFailingRolloutIsReported(t *testing.T) {
+func TestFailingRolloutIsOnlyReportedWhenRevertIsOff(t *testing.T) {
 	short := corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{StartedAt: *minutesAgo(3), FinishedAt: *minutesAgo(2)}}
 	looping := instrumentedPod("orders-abc12-b", "all", 57)
 	looping.Status.ContainerStatuses[0].State = waiting("CrashLoopBackOff")
@@ -516,7 +517,7 @@ func TestFailingRolloutIsReported(t *testing.T) {
 		"back-off": looping, "between back-offs": between, "image pull": pendingPod("orders-abc12-b", "all", "ImagePullBackOff", 5),
 	} {
 		t.Run(name, func(t *testing.T) {
-			r, c := profileFixture(t, testProfile(), instrumentedPod("orders-abc12-a", "all", 0), pod)
+			r, c := profileFixture(t, noRollback(), instrumentedPod("orders-abc12-a", "all", 0), pod)
 			out := reconcileProfile(t, r, c)
 			w, cond := out.Status.Workloads[0], out.Status.Conditions[0]
 			if w.State != v1.WorkloadStateRolled || !strings.Contains(w.Reason, pod.Name) || podGone(t, c, pod) {
@@ -705,6 +706,12 @@ func TestJobPodFailedByAgentInitContainer(t *testing.T) {
 	})
 	t.Run("rollout", func(t *testing.T) {
 		r, c := profileFixture(t, testProfile(), jobPod("import-a", "all"))
+		if out := reconcileProfile(t, r, c); out.Status.Workloads[0].State != v1.WorkloadStateReverted || strings.Contains(out.Status.Workloads[0].Reason, "canary") {
+			t.Fatalf("the Job's next pod would fail as well: %+v", out.Status)
+		}
+	})
+	t.Run("rollout without revert", func(t *testing.T) {
+		r, c := profileFixture(t, noRollback(), jobPod("import-a", "all"))
 		out := reconcileProfile(t, r, c)
 		if cond := out.Status.Conditions[0]; cond.Reason != "PodsFailing" || out.Status.Workloads[0].State != v1.WorkloadStateRolled {
 			t.Fatalf("%+v", out.Status)
@@ -861,5 +868,186 @@ func TestProfileSaysWhatItTakesOver(t *testing.T) {
 	}
 	if got := condition(t, reconcile("shop", "team"), v1.ConditionTakesOver); got.Type != "" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+func noRollback() *v1.Instrumentation {
+	p, off := testProfile(), false
+	p.Spec.Rollout.AutoRevert = &off
+	return p
+}
+
+// plainPod is a pod of the revision without the agent, created after a revert.
+func plainPod(name string, isReady bool, restarts int32) *corev1.Pod {
+	p := instrumentedPod(name, "all", restarts)
+	delete(p.Labels, v1.LabelInstrumented)
+	p.Annotations = map[string]string{v1.AnnotationInstrumentationStatus: "skipped"}
+	p.Spec = corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}}
+	status := corev1.ConditionFalse
+	if isReady {
+		status = corev1.ConditionTrue
+	}
+	p.Status.Conditions = []corev1.PodCondition{ready(status, minutesAgo(1))}
+	return p
+}
+
+func gone(t *testing.T, c client.Client, pods []*corev1.Pod) (n int) {
+	t.Helper()
+	for _, p := range pods {
+		if podGone(t, c, p) {
+			n++
+		}
+	}
+	return n
+}
+
+func rolloutOf(t *testing.T, healthy, failing int, fail func(string) *corev1.Pod) (all []client.Object, bad []*corev1.Pod) {
+	t.Helper()
+	for i := range healthy {
+		p := instrumentedPod(fmt.Sprintf("orders-abc12-h%d", i), "all", 0)
+		p.Status.Conditions = []corev1.PodCondition{ready(corev1.ConditionTrue, minutesAgo(4))}
+		all = append(all, p)
+	}
+	for i := range failing {
+		p := fail(fmt.Sprintf("orders-abc12-x%d", i))
+		all, bad = append(all, p), append(bad, p)
+	}
+	return all, bad
+}
+
+func crashing(name string) *corev1.Pod { return instrumentedPod(name, "all", 5) }
+
+func TestBlockedPodsOfARolloutAreReplacedAtOnce(t *testing.T) {
+	all, bad := rolloutOf(t, 6, 2, func(n string) *corev1.Pod { return pendingPod(n, "all", "ImagePullBackOff", 5) })
+	r, c := profileFixture(t, append(all, testProfile())...)
+	out := reconcileProfile(t, r, c)
+	w := out.Status.Workloads[0]
+	if w.State != v1.WorkloadStateReverted || !strings.Contains(w.Reason, "2 of 8 pods failed with the agent; pod orders-abc12-x0: agent init container") {
+		t.Fatalf("%+v", w)
+	}
+	if gone(t, c, bad) != 2 || podGone(t, c, all[0].(*corev1.Pod)) {
+		t.Fatal("both blocked pods must go and working ones stay")
+	}
+	out = reconcileProfile(t, r, c)
+	if w := out.Status.Workloads[0]; w.State != v1.WorkloadStateReverted || w.Pods != 6 {
+		t.Fatalf("record lost while other pods carry the agent: %+v", w)
+	}
+	if got := condition(t, out, "Ready"); got.Reason != "AgentCannotStart" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// A crash is only blamed on the agent once a pod runs without it.
+func TestCrashingRolloutIsTestedWithOnePod(t *testing.T) {
+	setup := func(t *testing.T) (*InstrumentationReconciler, client.Client, []*corev1.Pod) {
+		all, bad := rolloutOf(t, 0, 4, crashing)
+		r, c := profileFixture(t, append(all, testProfile())...)
+		reconcileProfile(t, r, c)
+		if n := gone(t, c, bad); n != 1 {
+			t.Fatalf("%d pods replaced at first, want 1", n)
+		}
+		reconcileProfile(t, r, c) // the replacement is not visible yet
+		if n := gone(t, c, bad); n != 1 {
+			t.Fatalf("%d pods replaced before the first replacement was seen", n)
+		}
+		return r, c, bad
+	}
+	create := func(t *testing.T, c client.Client, p *corev1.Pod) {
+		t.Helper()
+		if err := c.Create(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	later := func(r *InstrumentationReconciler) {
+		now := r.now()
+		r.Now = func() time.Time { return now.Add(2 * time.Minute) }
+	}
+	t.Run("starting", func(t *testing.T) {
+		r, c, bad := setup(t)
+		create(t, c, plainPod("orders-abc12-n", false, 0))
+		later(r)
+		reconcileProfile(t, r, c)
+		if n := gone(t, c, bad); n != 1 {
+			t.Fatalf("%d pods replaced while the first replacement starts", n)
+		}
+	})
+	t.Run("agent to blame", func(t *testing.T) {
+		r, c, bad := setup(t)
+		create(t, c, plainPod("orders-abc12-n", true, 0))
+		out := reconcileProfile(t, r, c)
+		if n := gone(t, c, bad); n != 4 || strings.Contains(out.Status.Workloads[0].Reason, notTheAgent) {
+			t.Fatalf("%d replaced: %+v", n, out.Status.Workloads[0])
+		}
+	})
+	t.Run("ready between crashes", func(t *testing.T) {
+		all, bad := rolloutOf(t, 0, 3, func(n string) *corev1.Pod {
+			p := crashing(n)
+			p.Status.Conditions = []corev1.PodCondition{ready(corev1.ConditionTrue, minutesAgo(1))}
+			return p
+		})
+		r, c := profileFixture(t, append(all, testProfile(), plainPod("orders-abc12-n", true, 0))...)
+		reconcileProfile(t, r, c)
+		if n := gone(t, c, bad); n != 1 {
+			t.Fatalf("%d serving pods replaced at once", n)
+		}
+	})
+	t.Run("application to blame", func(t *testing.T) {
+		r, c, bad := setup(t)
+		create(t, c, plainPod("orders-abc12-n", false, 5))
+		var out *v1.Instrumentation
+		for range 3 {
+			later(r)
+			out = reconcileProfile(t, r, c)
+		}
+		w := out.Status.Workloads[0]
+		if n := gone(t, c, bad); n != 1 || strings.Count(w.Reason, notTheAgent) != 1 {
+			t.Fatalf("%d replaced: %+v", n, w)
+		}
+		if got := condition(t, out, "Ready"); got.Status != metav1.ConditionFalse || !strings.Contains(got.Message, "probably not the cause") {
+			t.Fatalf("%+v", got)
+		}
+	})
+}
+
+func TestRolloutIsNotRevertedWithoutGoodReason(t *testing.T) {
+	proven := instrumentedPod("orders-abc12-old", "all", 0)
+	proven.Status.StartTime = minutesAgo(45)
+	proven.Status.Conditions = []corev1.PodCondition{ready(corev1.ConditionTrue, minutesAgo(44))}
+	bare := crashing("tool")
+	bare.OwnerReferences = nil
+	few, _ := rolloutOf(t, 9, 1, crashing)
+	half, _ := rolloutOf(t, 1, 1, crashing)
+	for name, objects := range map[string][]client.Object{
+		"one pod of ten":                few,
+		"the revision has run well":     append([]client.Object{proven}, half...),
+		"pods without the agent crash":  append([]client.Object{plainPod("orders-abc12-n", false, 6)}, half...),
+		"nothing would create it again": {bare},
+		"the trial of the pod is over":  {func() *corev1.Pod { p := crashing("orders-abc12-l"); p.Status.StartTime = minutesAgo(200); return p }()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, c := profileFixture(t, append([]client.Object{testProfile()}, objects...)...)
+			out := reconcileProfile(t, r, c)
+			for _, w := range out.Status.Workloads {
+				if w.State == v1.WorkloadStateReverted {
+					t.Fatalf("%+v", w)
+				}
+			}
+			for _, o := range objects {
+				if podGone(t, c, o.(*corev1.Pod)) {
+					t.Fatalf("%s was removed", o.GetName())
+				}
+			}
+		})
+	}
+}
+
+// Eviction deletes a bare canary pod for good, and with it the application.
+func TestBareCanaryIsNotRemoved(t *testing.T) {
+	bare := instrumentedPod("tool", "canary", 5)
+	bare.OwnerReferences = nil
+	r, c := profileFixture(t, testProfile(), bare)
+	out := reconcileProfile(t, r, c)
+	if out.Status.Workloads[0].State != v1.WorkloadStateReverted || podGone(t, c, bare) {
+		t.Fatalf("%+v gone=%v", out.Status.Workloads[0], podGone(t, c, bare))
 	}
 }

@@ -178,6 +178,10 @@ instrumentation:
     canary:
       maxRestarts: 3
       autoRevert: true
+    # Workloads with the label "true": stop the agent for a revision when a
+    # fifth of its pods or more fail with it, and replace the failing pods.
+    rollout:
+      autoRevert: true
   # Names of kubernetes.io/dockerconfigjson Secrets (in profile namespaces)
   # that profiles may name in spec.registry.credentialsSecret. The operator is
   # granted get on exactly these Secrets and nothing else.
