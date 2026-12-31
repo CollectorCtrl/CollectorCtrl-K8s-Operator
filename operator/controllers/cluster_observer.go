@@ -76,9 +76,11 @@ type ClusterObserver struct {
 	// InstrumentationEnabled adds each workload's auto-instrumentation state
 	// to the readiness report (requires the Instrumentation CRD).
 	InstrumentationEnabled bool
-	client                 *opamp.Client
-	lastReadiness          time.Time
-	lastReadinessSum       [sha256.Size]byte
+	// OperatorNamespace holds the default Instrumentation profile.
+	OperatorNamespace string
+	client            *opamp.Client
+	lastReadiness     time.Time
+	lastReadinessSum  [sha256.Size]byte
 }
 
 // NeedLeaderElection keeps a single cluster connection per cluster.

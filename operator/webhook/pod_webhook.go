@@ -31,10 +31,6 @@ import (
 // Path the webhook is served on.
 const Path = "/mutate-pod-java"
 
-// DefaultProfileName is the profile in the operator namespace that applies
-// when a namespace has none of its own.
-const DefaultProfileName = "default"
-
 // PodInjector handles pod CREATE admission. Every answer is "allowed": the
 // webhook changes pods or records why it did not, and never blocks a start
 // (the configuration also uses failurePolicy Ignore). The caller is not
@@ -162,7 +158,7 @@ func (h *PodInjector) profile(ctx context.Context, namespace string, annotations
 		return nil
 	}
 	p := &v1.Instrumentation{}
-	if err := reader.Get(ctx, client.ObjectKey{Namespace: h.OperatorNamespace, Name: DefaultProfileName}, p); err != nil {
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: h.OperatorNamespace, Name: instrument.DefaultProfileName}, p); err != nil {
 		return nil
 	}
 	return p

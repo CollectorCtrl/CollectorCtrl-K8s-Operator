@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -30,7 +32,6 @@ import (
 	"github.com/collectorctrl/collectorctrl/internal/instrument"
 	"github.com/collectorctrl/collectorctrl/internal/readiness"
 	v1 "github.com/collectorctrl/collectorctrl/operator/api/v1alpha1"
-	"github.com/collectorctrl/collectorctrl/operator/webhook"
 )
 
 // InstrumentationReconciler keeps Instrumentation status current: which
@@ -75,7 +76,7 @@ func (r *InstrumentationReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	status, reverts, failing := r.rollUp(ctx, profile, mine)
+	status, reverts, failing, blocked := r.rollUp(ctx, profile, mine)
 	ready := metav1.Condition{
 		Type: "Ready", Status: metav1.ConditionTrue, Reason: "Active", ObservedGeneration: profile.Generation,
 		Message:            fmt.Sprintf("%d pods instrumented across %d workload revisions", status.PodsInstrumented, len(status.Workloads)),
@@ -85,6 +86,12 @@ func (r *InstrumentationReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	takesOver, err := r.takesOver(ctx, ref, pods.Items)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	blame, others := splitReverts(profile, status, mine)
+	blocked = append(blocked, blame...)
 	invalid := instrument.ValidateProfile(profile)
 	switch {
 	case invalid != nil:
@@ -93,14 +100,29 @@ func (r *InstrumentationReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	case len(rejected) > 0:
 		ready.Status, ready.Reason = metav1.ConditionFalse, "PodsNotCreated"
 		ready.Message += "; " + firstOf(rejected)
+	case len(blocked) > 0:
+		// Before PodsFailing: this one is up to the profile, not to an application.
+		ready.Status, ready.Reason = metav1.ConditionFalse, "AgentCannotStart"
+		ready.Message += "; " + firstOf(blocked)
 	case len(failing) > 0:
 		ready.Status, ready.Reason = metav1.ConditionFalse, "PodsFailing"
 		ready.Message += "; " + firstOf(failing)
-	}
-	if len(profile.Status.Conditions) == 1 && profile.Status.Conditions[0].Status == ready.Status {
-		ready.LastTransitionTime = profile.Status.Conditions[0].LastTransitionTime
+	case len(others) > 0:
+		ready.Message += "; reverted: " + firstOf(others)
 	}
 	status.Conditions = []metav1.Condition{ready}
+	if len(takesOver) > 0 {
+		status.Conditions = append(status.Conditions, metav1.Condition{
+			Type: v1.ConditionTakesOver, Status: metav1.ConditionTrue, Reason: "AtNextRestart", ObservedGeneration: profile.Generation,
+			Message: "pods that restart get this profile instead of the one they run with: " + firstOf(takesOver), LastTransitionTime: ready.LastTransitionTime,
+		})
+	}
+	for i := range status.Conditions {
+		c := &status.Conditions[i]
+		if old := meta.FindStatusCondition(profile.Status.Conditions, c.Type); old != nil && old.Status == c.Status {
+			c.LastTransitionTime = old.LastTransitionTime
+		}
+	}
 	status.ObservedGeneration = profile.Generation
 
 	// Status first: the webhook reads the revert from status, so it must be
@@ -166,9 +188,10 @@ type revert struct {
 
 // rollUp computes the new status from the profile's pods, carrying reverted
 // revisions forward while any pod of the workload still asks for the agent.
-// It also returns the canary pods to remove and one line per workload revision
-// with an instrumented pod in trouble.
-func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Instrumentation, pods []corev1.Pod) (v1.InstrumentationStatus, []revert, []string) {
+// It also returns the canary pods to remove, one line per workload revision
+// with an instrumented pod in trouble, and one per revision whose agent cannot
+// start.
+func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Instrumentation, pods []corev1.Pod) (v1.InstrumentationStatus, []revert, []string, []string) {
 	type key struct{ ns, kind, name, rev string }
 	groups := map[key]*v1.InstrumentedWorkload{}
 	previous := map[key]v1.InstrumentedWorkload{}
@@ -180,7 +203,7 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 		return pods[i].Namespace+"/"+pods[i].Name < pods[j].Namespace+"/"+pods[j].Name
 	})
 	var reverts []revert
-	troubles := map[key]string{}
+	troubles, blocks := map[key]string{}, map[key]string{}
 	now := metav1.NewTime(r.now())
 	total := int32(0)
 	for i := range pods {
@@ -205,7 +228,7 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 			if prev, ok := previous[k]; ok {
 				g.State, g.LastTransition = prev.State, prev.LastTransition
 				if prev.State == v1.WorkloadStateReverted {
-					g.Reason = prev.Reason
+					g.Reason, g.ProfileGeneration = prev.Reason, prev.ProfileGeneration
 				}
 			}
 			groups[k] = g
@@ -226,7 +249,7 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 			switch {
 			case g.State == v1.WorkloadStateReverted:
 			case canary:
-				g.State, g.Reason, g.LastTransition = v1.WorkloadStateReverted, "canary "+reason, &now
+				g.State, g.Reason, g.LastTransition, g.ProfileGeneration = v1.WorkloadStateReverted, "canary "+reason, &now, profile.Generation
 				logf.FromContext(ctx).Info("canary reverted", "workload", w.Kind+"/"+w.Name, "namespace", p.Namespace, "pod", p.Name, "reason", g.Reason, "deletePod", false)
 			case troubles[k] == "":
 				g.Reason, troubles[k] = reason, reason
@@ -257,10 +280,16 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 		}
 		if canary {
 			if reason, failing := r.canaryFailing(ctx, p, profile.MaxRestartsOrDefault(), now.Time); failing {
-				g.State, g.Reason, g.LastTransition = v1.WorkloadStateReverted, reason, &now
+				g.State, g.Reason, g.LastTransition, g.ProfileGeneration = v1.WorkloadStateReverted, reason, &now, profile.Generation
 				reverts = append(reverts, revert{pod: *p, workload: w, reason: reason})
 				troubles[k] = reason
 				continue
+			}
+		}
+		if reason := agentWaiting(p, now.Time); reason != "" && blocks[k] == "" {
+			blocks[k] = "pod " + p.Name + reason
+			if g.Reason == "" {
+				g.Reason = blocks[k]
 			}
 		}
 		if troubles[k] == "" {
@@ -301,12 +330,109 @@ func (r *InstrumentationReconciler) rollUp(ctx context.Context, profile *v1.Inst
 		a, b := out.Workloads[i], out.Workloads[j]
 		return a.Namespace+"/"+a.Kind+"/"+a.Name+"/"+a.Revision < b.Namespace+"/"+b.Kind+"/"+b.Name+"/"+b.Revision
 	})
-	failing := make([]string, 0, len(troubles))
-	for k, reason := range troubles {
-		failing = append(failing, k.ns+"/"+k.kind+"/"+k.name+": "+reason)
+	lines := func(m map[key]string) []string {
+		l := make([]string, 0, len(m))
+		for k, reason := range m {
+			l = append(l, k.ns+"/"+k.kind+"/"+k.name+": "+reason)
+		}
+		sort.Strings(l)
+		return l
 	}
-	sort.Strings(failing)
-	return out, reverts, failing
+	return out, reverts, lines(troubles), lines(blocks)
+}
+
+// splitReverts separates the reverted workloads. blame holds those where the
+// agent itself did not start: any other workload would meet the same, so the
+// profile is not Ready. That ends when the profile is changed, or when the
+// agent starts in some pod after the revert. others failed with a running
+// agent, which can be up to the application.
+func splitReverts(profile *v1.Instrumentation, status v1.InstrumentationStatus, pods []corev1.Pod) (blame, others []string) {
+	var worked time.Time
+	for i := range pods {
+		for _, cs := range pods[i].Status.InitContainerStatuses {
+			if t := cs.State.Terminated; cs.Name == instrument.InitContainerName && t != nil && t.ExitCode == 0 {
+				worked = latest(worked, t.FinishedAt.Time)
+			}
+		}
+	}
+	for _, w := range status.Workloads {
+		if w.State != v1.WorkloadStateReverted {
+			continue
+		}
+		line := w.Namespace + "/" + w.Kind + "/" + w.Name + ": " + w.Reason
+		changed := w.ProfileGeneration != 0 && w.ProfileGeneration != profile.Generation
+		switch {
+		case !strings.Contains(w.Reason, agentInit):
+			others = append(others, line)
+		case !changed && (w.LastTransition == nil || !worked.After(w.LastTransition.Time)):
+			blame = append(blame, line)
+		}
+	}
+	return blame, others
+}
+
+// takesOver lists workloads that run with another profile and get this one
+// when their pods restart, because a profile was created, deleted or renamed
+// since. Workloads that name their profile are not affected.
+func (r *InstrumentationReconciler) takesOver(ctx context.Context, ref string, pods []corev1.Pod) ([]string, error) {
+	var all v1.InstrumentationList
+	if err := r.List(ctx, &all); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var out []string
+	for i := range pods {
+		p := &pods[i]
+		runs := p.Annotations[v1.AnnotationInstrumentation]
+		if runs == "" || runs == ref || p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		w := instrument.OwnerOf(p)
+		line := p.Namespace + "/" + w.Kind + "/" + w.Name + " (now " + runs + ")"
+		if seen[line+w.Revision] {
+			continue
+		}
+		seen[line+w.Revision] = true
+		template, err := r.templateOf(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		if template != nil && instrument.ProfileFor(template.Annotations, p.Namespace, r.OperatorNamespace, all.Items) == ref {
+			out = append(out, line)
+		}
+	}
+	sort.Strings(out)
+	return slices.Compact(out), nil
+}
+
+// templateOf returns the pod template a pod was made from; nil when its owner
+// is gone or of another kind. The pod itself always names a profile: the
+// webhook writes the one it used.
+func (r *InstrumentationReconciler) templateOf(ctx context.Context, p *corev1.Pod) (*corev1.PodTemplateSpec, error) {
+	owner := metav1.GetControllerOf(p)
+	if owner == nil {
+		return nil, nil
+	}
+	key := client.ObjectKey{Namespace: p.Namespace, Name: owner.Name}
+	var err error
+	var template *corev1.PodTemplateSpec
+	switch owner.Kind {
+	case "ReplicaSet":
+		o := &appsv1.ReplicaSet{}
+		err, template = r.Get(ctx, key, o), &o.Spec.Template
+	case "StatefulSet":
+		o := &appsv1.StatefulSet{}
+		err, template = r.Get(ctx, key, o), &o.Spec.Template
+	case "DaemonSet":
+		o := &appsv1.DaemonSet{}
+		err, template = r.Get(ctx, key, o), &o.Spec.Template
+	default:
+		return nil, nil
+	}
+	if err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	return template, nil
 }
 
 // firstOf keeps a condition message short.
@@ -363,17 +489,11 @@ func (r *InstrumentationReconciler) rejectedPods(ctx context.Context, profile *v
 
 // appliesTo mirrors the webhook's choice of profile for pods of a ReplicaSet.
 func (r *InstrumentationReconciler) appliesTo(ctx context.Context, profile *v1.Instrumentation, rs *appsv1.ReplicaSet) (bool, error) {
-	if ns, name := instrument.ProfileRef(rs.Spec.Template.Annotations); name != "" {
-		return name == profile.Name && (ns == profile.Namespace || (ns == "" && rs.Namespace == profile.Namespace)), nil
-	}
 	var local v1.InstrumentationList
 	if err := r.List(ctx, &local, client.InNamespace(rs.Namespace)); err != nil {
 		return false, err
 	}
-	if len(local.Items) == 1 {
-		return profile.Namespace == rs.Namespace && profile.Name == local.Items[0].Name, nil
-	}
-	return profile.Namespace == r.OperatorNamespace && profile.Name == webhook.DefaultProfileName, nil
+	return instrument.ProfileFor(rs.Spec.Template.Annotations, rs.Namespace, r.OperatorNamespace, local.Items) == profile.Namespace+"/"+profile.Name, nil
 }
 
 // revertGrace keeps a fresh revert record even when nothing can be seen
@@ -438,6 +558,9 @@ const (
 	// configuration error. It covers about five pull attempts, so a registry
 	// hiccup does not count.
 	startErrorDeadline = 3 * time.Minute
+	// reportDelay is how long the agent may stay in such an error before the
+	// profile says so. Nothing is reverted yet.
+	reportDelay = 30 * time.Second
 	// agentInitDeadline bounds the agent init container without any error: it
 	// copies one file, so all that can take minutes is a hanging image pull.
 	agentInitDeadline = 10 * time.Minute
@@ -453,6 +576,21 @@ const (
 	// fails twice within it is in trouble, although the kubelet never backs off.
 	recentFailure = time.Hour
 )
+
+// agentInit is in every reason that blames the agent's own container, also in
+// records written by 0.9.0 and 0.9.1.
+const agentInit = "agent init container"
+
+// agentWaiting says that the agent cannot start so far, before the deadline
+// that ends the canary.
+func agentWaiting(p *corev1.Pod, now time.Time) string {
+	for _, cs := range p.Status.InitContainerStatuses {
+		if w := cs.State.Waiting; cs.Name == instrument.InitContainerName && w != nil && startErrors[w.Reason] && now.Sub(podStart(p)) >= reportDelay {
+			return fmt.Sprintf(": %s cannot start (%s)", agentInit, w.Reason)
+		}
+	}
+	return ""
+}
 
 // startErrors are the waiting reasons of a container the kubelet cannot start.
 var startErrors = map[string]bool{

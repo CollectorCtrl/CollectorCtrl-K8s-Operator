@@ -166,3 +166,35 @@ func invalidResources(r corev1.ResourceRequirements) string {
 	}
 	return ""
 }
+
+// DefaultProfileName is the profile in the operator namespace that applies
+// when neither the pod nor its namespace chooses one.
+const DefaultProfileName = "default"
+
+// ProfileFor names the profile ("namespace/name") that new pods with these
+// template annotations get: the one they name, else the only one in their
+// namespace, else the default. profiles may hold those of other namespaces.
+// It does not say whether the named or the default profile exists.
+func ProfileFor(annotations map[string]string, namespace, operatorNamespace string, profiles []v1.Instrumentation) string {
+	if ns, name := ProfileRef(annotations); name != "" {
+		if ns == "" {
+			ns = namespace
+		}
+		return ns + "/" + name
+	}
+	local := ""
+	for i := range profiles {
+		if profiles[i].Namespace != namespace {
+			continue
+		}
+		if local != "" { // more than one: none of them is meant
+			local = ""
+			break
+		}
+		local = namespace + "/" + profiles[i].Name
+	}
+	if local != "" {
+		return local
+	}
+	return operatorNamespace + "/" + DefaultProfileName
+}

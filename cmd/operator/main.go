@@ -157,6 +157,7 @@ func main() {
 		if d, err := time.ParseDuration(os.Getenv("READINESS_INTERVAL")); err == nil {
 			observer.ReadinessInterval = d
 		}
+		observer.OperatorNamespace = os.Getenv("POD_NAMESPACE")
 		observer.ReadinessExclude = readinessExclusions(os.Getenv("READINESS_EXCLUDE_NAMESPACES"), os.Getenv("POD_NAMESPACE"))
 		observer.InstrumentationEnabled = instrumentation
 		if err := mgr.Add(observer); err != nil {

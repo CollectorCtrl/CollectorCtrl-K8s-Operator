@@ -2,8 +2,8 @@ apiVersion: v2
 name: collectorctrl-operator
 description: Observes OpenTelemetry Collector workloads (any vendor chart) and application instrumentation readiness, reports them to CollectorCtrl over OpAMP, and optionally adds the OpenTelemetry Java agent to opted-in workloads
 type: application
-version: 0.5.1
-appVersion: "0.9.1"
+version: 0.5.2
+appVersion: "0.9.2"
 home: https://collectorctrl.com
 sources:
   - https://github.com/CollectorCtrl/CollectorCtrl-K8s-Operator
@@ -32,10 +32,8 @@ annotations:
       description: Java auto-instrumentation profile (OTLP exporter, agent image, canary and revert)
   artifacthub.io/changes: |
     - kind: added
-      description: Java auto-instrumentation webhook and Instrumentation CRD (instrumentation.enabled, off by default)
+      description: A profile names the running workloads it takes over at their next restart (condition TakesOver)
     - kind: added
-      description: instrumentation.defaultProfile values create a default profile; instrumentation.registryCredentialSecrets grants registry credential reads
-    - kind: changed
-      description: With instrumentation enabled, RBAC adds instrumentations, namespace get, pod delete and the operator's own webhook configuration
-    - kind: added
-      description: Readiness report lists every container's OTEL_* settings; collector connections carry clusterName
+      description: kubectl get instrumentations shows Ready and its reason
+    - kind: fixed
+      description: A profile is Ready=False (AgentCannotStart) while its agent cannot start, also after the canary was reverted

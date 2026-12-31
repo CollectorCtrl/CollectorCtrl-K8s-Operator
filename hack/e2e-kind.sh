@@ -32,6 +32,8 @@ fail() {
   exit 1
 }
 step() { echo; echo "==> $*"; }
+# condition NAMESPACE PROFILE TYPE FIELD prints one field of a profile's condition.
+condition() { kubectl -n "$1" get instrumentation "$2" -o jsonpath="{.status.conditions[?(@.type==\"$3\")].$4}"; }
 # Pods named in the operator's "canary reverted" lines (stdin), each once: the
 # operator logs a pod again until it sees that the pod is being deleted.
 reverted_pods() { sed -n 's/.*canary reverted.*"pod": *"\([^"]*\)".*/\1/p' | sort -u; }
@@ -307,7 +309,13 @@ REVERTED="$(kubectl -n "$NS" logs "deploy/${RELEASE}" | reverted_pods)"
 [ "$(grep -c . <<<"$REVERTED")" = "1" ] || fail "expected exactly one reverted pod, saw: ${REVERTED:-none}"
 ST="$(kubectl -n shop get instrumentation broken-agent -o jsonpath='{.status.workloads[0].state}')"
 [ "$ST" = "reverted" ] || fail "revert record lost after pod recreation (state: ${ST:-none})"
-echo "Revert ok: one pod reverted, replacement pods start without the agent, record kept"
+# Billing and inventory run with the default profile; broken-agent is the first in their namespace.
+TAKES="$(condition shop broken-agent TakesOver message)"
+case "$TAKES" in
+  *"shop/Deployment/billing (now ${NS}/default)"*) ;;
+  *) fail "broken-agent does not say that it takes over billing: ${TAKES:-no condition}" ;;
+esac
+echo "Revert ok: one pod reverted, replacement pods start without the agent, record kept, takeover announced"
 
 step "Canary revert: an agent image that cannot be pulled does not keep the application down"
 kubectl create namespace no-registry --dry-run=client -o yaml | kubectl apply -f -
@@ -335,6 +343,15 @@ spec:
           command: ["sh", "-c", "sleep 3600"]
           env: [{name: JAVA_HOME, value: /opt/java}]
 EOF2
+# The profile says so long before the revert, and still does afterwards.
+for _ in $(seq 1 40); do
+  WHY="$(condition no-registry unpullable Ready reason)"
+  [ "$WHY" = "AgentCannotStart" ] && break
+  sleep 3
+done
+[ "$WHY" = "AgentCannotStart" ] || fail "profile with an unpullable agent image is not reported (Ready reason: ${WHY:-none})"
+ST="$(kubectl -n no-registry get instrumentation unpullable -o jsonpath='{.status.workloads[0].state}')"
+[ "$ST" = "canary" ] || fail "expected the canary to be on trial still, got: ${ST:-none}"
 # Longer than for a crash: a pull error counts only after a grace period.
 ST=""
 for _ in $(seq 1 120); do
@@ -345,7 +362,8 @@ done
 [ "$ST" = "reverted" ] || fail "canary with an unpullable agent image was not reverted (state: ${ST:-none})"
 kubectl -n no-registry rollout status deploy/catalog --timeout=120s || fail "catalog did not start without the agent"
 [ -z "$(kubectl -n no-registry get pods -l app=catalog,collectorctrl.io/instrumented=java --field-selector=status.phase=Running -o name)" ] || fail "catalog still runs with the agent"
-echo "Unpullable image ok: reverted, application running without the agent"
+[ "$(condition no-registry unpullable Ready status)" = "False" ] || fail "profile is Ready again although its agent never started"
+echo "Unpullable image ok: reported, reverted, application running without the agent, profile not Ready"
 
 step "LimitRange: the agent's init container keeps to the namespace's limits"
 kubectl create namespace limited --dry-run=client -o yaml | kubectl apply -f -

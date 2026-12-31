@@ -114,6 +114,7 @@ func (o *ClusterObserver) Readiness(ctx context.Context) (opamp.InstrumentationR
 		}
 		if o.InstrumentationEnabled {
 			w.Instrumentation = instrumentationState(tmpl, pods, profiles, ns, kind, obj.GetName())
+			noteNextProfile(w.Instrumentation, instrument.ProfileFor(tmpl.Annotations, ns, o.OperatorNamespace, profiles))
 			notePartialCoverage(containers, w.Instrumentation)
 		}
 		verdicts := make([]string, 0, len(containers))
@@ -277,6 +278,19 @@ func hasConflict(containers []readiness.Container) bool {
 		}
 	}
 	return false
+}
+
+// noteNextProfile says when pods get another profile at their next restart,
+// because one was created or deleted since they started.
+func noteNextProfile(st *opamp.InstrumentationState, next string) {
+	if st == nil || st.Requested == "" || st.Pods == 0 || st.Profile == "" || st.Profile == next ||
+		(st.State != v1.WorkloadStateRolled && st.State != v1.WorkloadStateCanary) {
+		return
+	}
+	if st.Reason != "" {
+		st.Reason += "; "
+	}
+	st.Reason += "pods that restart get the profile " + next + " instead of " + st.Profile
 }
 
 // instrumentationState summarises CollectorCtrl's own Java auto-instrumentation
